@@ -1,0 +1,6 @@
+[submodule "vscode"]
+	path = vscode
+	url = https://github.com/emranB/vscode.git
+[submodule "kilo"]
+	path = kilo
+	url = https://github.com/emranB/kilocode.git

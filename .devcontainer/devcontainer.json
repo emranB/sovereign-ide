@@ -1,0 +1,17 @@
+{
+  "name": "Sovereign IDE",
+  "dockerComposeFile": "compose.yaml",
+  "service": "workspace",
+  "workspaceFolder": "/workspace",
+  "remoteUser": "node",
+  "updateRemoteUserUID": false,
+  "shutdownAction": "none",
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "telemetry.telemetryLevel": "off",
+        "remote.autoForwardPorts": false
+      }
+    }
+  }
+}

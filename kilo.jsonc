@@ -1,0 +1,80 @@
+{
+  "$schema": "https://app.kilo.ai/config.json",
+  "model": "ollama/gemma4:26b-a4b-it-qat",
+  "small_model": "ollama/qwen3.5:4b",
+  "memory_model": "ollama/qwen3.5:4b",
+  "autoupdate": false,
+  "disabled_providers": ["kilo"],
+  "provider": {
+    "ollama": {
+      "options": { "baseURL": "http://ollama:11434/v1" },
+      "models": {
+        "qwen3.5:4b": {
+          "name": "Qwen 3.5 4B (local)",
+          "tool_call": true,
+          "limit": { "context": 12288, "output": 4096 }
+        },
+        "gemma4:12b-it-qat": {
+          "name": "Gemma 4 12B QAT (local)",
+          "tool_call": true,
+          "limit": { "context": 8192, "output": 4096 }
+        },
+        "gemma4:26b-a4b-it-qat": {
+          "name": "Gemma 4 26B A4B QAT (local)",
+          "tool_call": true,
+          "limit": { "context": 12288, "output": 4096 }
+        },
+        "gemma4:31b-it-qat": {
+          "name": "Gemma 4 31B QAT (local)",
+          "tool_call": true,
+          "limit": { "context": 12288, "output": 4096 }
+        },
+        "north-mini-code-1.0:q4_K_M": {
+          "name": "Cohere North Mini Code 1.0 (local)",
+          "tool_call": true,
+          "limit": { "context": 8192, "output": 4096 }
+        },
+        "gpt-oss:20b": {
+          "name": "GPT-OSS 20B (local)",
+          "tool_call": true,
+          "limit": { "context": 8192, "output": 4096 }
+        }
+      }
+    }
+  },
+  "indexing": {
+    "enabled": false,
+    "provider": "ollama",
+    "model": "qwen3-embedding:sovereign-8k",
+    "dimension": 1024,
+    "ollama": { "baseUrl": "http://ollama:11434" },
+    "vectorStore": "lancedb"
+  },
+  "snapshot": true,
+  "share": "disabled",
+  "mcp": {},
+  "permission": {
+    "*": "ask",
+    "read": {
+      "*": "allow",
+      "*.env": "deny",
+      "*.env.*": "deny",
+      "*/node_modules/*": "deny",
+      "test/dist/*": "deny"
+    },
+    "edit": {
+      "*": "ask",
+      "test/*": "allow",
+      "*.env": "deny",
+      "*.env.*": "deny",
+      "*/node_modules/*": "deny",
+      "test/dist/*": "deny"
+    },
+    "bash": "ask",
+    "glob": "allow",
+    "grep": "allow",
+    "external_directory": "deny",
+    "webfetch": "deny",
+    "websearch": "deny"
+  }
+}
