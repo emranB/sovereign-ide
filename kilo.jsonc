@@ -1,8 +1,8 @@
 {
   "$schema": "https://app.kilo.ai/config.json",
   "model": "ollama/gemma4:26b-a4b-it-qat",
-  "small_model": "ollama/qwen3.5:4b",
-  "memory_model": "ollama/qwen3.5:4b",
+  "small_model": "ollama/gemma4:12b-it-qat",
+  "memory_model": "ollama/gemma4:12b-it-qat",
   "autoupdate": false,
   "disabled_providers": ["kilo"],
   "provider": {
@@ -45,8 +45,8 @@
   "indexing": {
     "enabled": false,
     "provider": "ollama",
-    "model": "qwen3-embedding:sovereign-8k",
-    "dimension": 1024,
+    "model": "embeddinggemma-2:270m",
+    "dimension": 512,
     "ollama": { "baseUrl": "http://ollama:11434" },
     "vectorStore": "lancedb"
   },

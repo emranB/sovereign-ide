@@ -4,7 +4,8 @@ An offline-first code editor with a local coding agent, built around your worksp
 
 - **Run completely offline.** Once the editor, Ollama, and model weights are installed, editing and local inference work without internet access or a cloud account.
 - **Zero built-in telemetry.** The editor and agent have telemetry collection, crash reporting, and trace exports disabled.
-- **Tuned for Gemma.** Sovereign runs project checks, feeds failures back for repair, and can escalate verified work to a stronger Gemma already installed in Ollama. Independent work can run in isolated Git worktrees before changes are combined.
+- **Model suites.** Choose Gemma or Qwen for local coding, or check the models you want in Custom. Enable **Auto escalation** to let a difficult subtask use the strongest approved model available.
+- **Tuned for Gemma.** Project checks return failures for repair, and independent work can run in isolated Git worktrees before changes are combined.
 - **Stay in control of edits.** Follow the agent across files, inspect colored inline diffs, and accept or reject changes at line, file, or workspace level. Dock or hide the agent, editor, and file explorer to suit your workflow.
 
 ![Sovereign Agent beside the editor with the file explorer docked below](docs/workspace.png)
@@ -13,7 +14,7 @@ An offline-first code editor with a local coding agent, built around your worksp
 
 ## Get started
 
-Install Ollama and download a Gemma model before going offline. The default is Gemma 4 26B A4B QAT. Gemma 4 12B QAT is a smaller option.
+Install Ollama and download a model before going offline. Windows can also run the editor and workspace locally while connecting to Ollama on Ubuntu over SSH. The default is Gemma 4 26B A4B QAT. Gemma 4 12B QAT is a smaller option.
 
 ```sh
 ollama pull gemma4:26b-a4b-it-qat

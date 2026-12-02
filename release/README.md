@@ -21,15 +21,29 @@ model. Use the download icon beside a missing model or **Add Ollama model**
 to enter a tag. Weights are downloaded to the machine running Ollama.
 **Refresh models** checks the endpoint again after it starts or reconnects.
 
-The default model is `gemma4:26b-a4b-it-qat`. For verified work, automatic
-switching only chooses stronger Gemma models listed by the configured
-Ollama endpoint. It skips missing tiers and stays local. Choose
-**Manage providers** in the picker to add an OpenAI-compatible, OpenAI,
-or Anthropic endpoint with the existing provider settings. Selecting a
-remote model sends the request and its context to that provider.
+Open the model picker above the conversation to choose **Gemma**, **Qwen**,
+or **Custom**. The two families list only matching Ollama chat models. Gemma
+defaults to 26B when installed. In Custom, check the models to make available
+and select the strongest one for handoff, then choose **Apply models**.
+Configure additional endpoints under **Manage providers**. Custom models
+from remote providers can receive the prompt and task context when selected
+or delegated. Embeddings use the project’s separate Indexing configuration.
 
-Generate the Windows config with `node release/local-config.mjs`. It defaults
-to loopback Ollama and leaves indexing disabled. To deploy the authenticated
+With **Auto escalation** enabled, the agent can request a stronger model for
+a difficult subtask. The runtime selects the strongest eligible model in the
+active suite. An Ollama model must appear in the server inventory to receive
+the handoff. Regular parallel tasks keep the parent model. With auto escalation
+off, delegated work also keeps the parent model. This setting applies to the
+desktop agent; the isolated benchmark verifier below has its own controls.
+
+Generate the Windows config with `node release/local-config.mjs`. The default
+Gemma class uses Gemma 4 26B for coding, Gemma 4 12B for small requests and
+memory, and EmbeddingGemma 2 270M for indexing. Pass `qwen` to use Qwen 3.5 4B
+and Qwen3-Embedding 0.6B, or `custom path/to/models.json` to select the models
+for each role. The custom JSON takes `model`, `small_model`, `memory_model`, and
+an `indexing` object with `model` and `dimension`. Download the chosen models
+in Ollama. Enable indexing in the project's Indexing settings to grant access
+to its files. The generated config points to loopback Ollama. To deploy the authenticated
 Ubuntu workspace backend, run
 `bash release/deploy-ubuntu-agent.sh /path/to/compiled/cli/bin`
 after the Ubuntu Ollama stack starts. The agent API binds to Ubuntu loopback
@@ -48,23 +62,39 @@ On Ubuntu, use the pinned toolchains and installed dependencies for both forks. 
 bash release/check-ui.sh /path/to/workbench /path/to/agent /path/to/new-bundle
 ```
 
-The command checks whitespace and types, runs the targeted agent tests, and builds both bundles. Assemble the Windows candidate with these bundles and the Sovereign theme. Run both checks below against that candidate in a Windows desktop session. Each run opens an isolated profile and scratch workspace. Run the checks in order because they use real keyboard and pointer input.
+To build the Linux and Windows CLI binaries together, install the locked
+platform dependencies and build both x64 targets from the agent checkout:
+
+```sh
+bun install --frozen-lockfile --os='*' --cpu='*'
+(cd packages/opencode && bun run script/build.ts --target=linux-x64 --target=win32-x64 --skip-install)
+```
+
+The UI check command checks whitespace and types, runs the targeted agent tests, and builds both bundles. Assemble the Windows candidate with these bundles and the Sovereign theme. Run the checks below against that candidate in a Windows desktop session. Each run opens an isolated profile and scratch workspace. Run the checks in order because they use real keyboard and pointer input.
 
 ```powershell
 node release/checks/layout.cjs "<Windows candidate directory>"
 node release/checks/restart.cjs "<Windows candidate directory>"
 node release/checks/model-panel.cjs "<Windows candidate directory>"
+# Run after starting the Ubuntu tunnel with -TunnelOnly.
+node release/checks/ubuntu-models.cjs "<Windows candidate directory>"
 ```
 
-Playwright must be resolvable by Node. Set `SOVEREIGN_PLAYWRIGHT_PATH` to the absolute path of an existing Playwright package if needed. The layout check covers both panel types, cancellations, keyboard docking, a 48-file workspace, and a narrow window. The restart check verifies that an empty workspace and its restored layout survive restart. The model panel check covers missing and installed states, progress, cancellation, a new tag, and chat through a controlled OpenAI-compatible endpoint. Review the saved screenshots before promoting a release.
+Playwright must be resolvable by Node. Set `SOVEREIGN_PLAYWRIGHT_PATH` to the absolute path of an existing Playwright package if needed. The layout check covers both panel types, cancellations, keyboard docking, a 48-file workspace, and a narrow window. The restart check verifies that an empty workspace and its restored layout survive restart. The model panel check covers suite filtering, custom enrollment, strongest-model handoff with escalation on, same-model delegation with escalation off, downloads, and chat through a controlled OpenAI-compatible endpoint. Review the saved screenshots before promoting a release.
+
+Place the Ubuntu launcher, generated `sovereign.local.jsonc`, and a
+`README.txt` with launch instructions in a metadata directory. Package
+the tested Windows candidate and validate the archive with:
+
+```powershell
+python release/package-windows.py "<Windows candidate directory>" "<metadata directory>" "<release.zip>"
+```
 
 ## Model routing and verification
 
-New sessions default to Gemma 26B. Gemma 12B, 31B, North Mini Code, Qwen, and
-GPT-OSS remain available. The **Sovereign Auto Switch** checkbox in VS Code
-Settings defaults to enabled. With it off, delegated Ollama tasks inherit the
-current model. Kilo can still run independent work in background sessions.
-Local inference requests queue when the backend has a single inference slot.
+The Windows launcher connects the local editor and agent to Ubuntu Ollama
+over loopback. The workspace stays on Windows. Ollama loads models on demand
+and queues requests when configured with a single inference slot.
 
 For automatic repair, enable the verifier in an exclusive disposable Docker
 Git checkout with `SOVEREIGN_VERIFY=1` and an isolated `XDG_STATE_HOME`.
@@ -92,6 +122,43 @@ current patch and diagnostics from Gemma 12B to a 26B child, then to a 31B
 child. The original session receives the outcome after the same checks run
 on the final candidate. This verifier assumes exclusive edit access to its checkout.
 Use separate worktrees for concurrent writers.
+
+### Persistent verified coding
+
+For an isolated coding run, add `"persistent": true` to the verifier
+options above. Use an ordinary coding turn on the installed Kilo backend.
+The verifier uses the session queue, tool outcomes, approved project
+checks, Stop, and installed Ollama model detection. It retains the goal
+across repair turns. With automatic switching enabled, it starts an
+eligible Gemma task on the first installed tier and advances only through
+installed tiers. The first eligible Gemma turn at each tier starts with thinking off.
+Turning off auto-switch keeps the selected model.
+
+Each repair carries the failing check and a focused next step. The policy
+can refresh the requirement, request a direct edit, or hand the same task
+to a higher tier. At the highest tier, repeated failing state after
+distinct repair strategies is a deadlock. Novel attempts can continue.
+A user interruption cancels the verified run. Commands and tools still
+follow Kilo's permissions.
+
+Use a scratch worktree. Persistent repair uses the last buildable
+checkpoint to explain a build regression and keeps the working copy
+intact when edit ownership is uncertain. The local verification journal
+records the attempt history for diagnosis. The persistent verifier is
+opt-in and its active controller is scoped to the running backend process.
+
+On Ubuntu, `benchmark/verified-goal.test.mjs` exercises the controller in
+the Node 22 workspace container. With the compiled Kilo CLI on PATH,
+`benchmark/verified-goal-runtime.test.mjs` uses a local scripted provider to
+check the first request and the deadlock transition at every tier.
+Run `benchmark/run.mjs` with
+`BENCH_VERIFIED_GOAL=1` in an isolated workspace container to run the cache
+fixture through the native Kilo backend. Pass a Gemma model ID and set
+`OLLAMA_BENCH_URL` to its Ollama endpoint. The verifier sees the public
+tests. The benchmark runs the independent scorer after the verifier has
+stopped. Set `BENCH_VERIFIED_TASK=async` for the async job runner.
+
+### Parallel worktree repair
 
 To opt in to parallel changes, add `parallel.branches` and `parallel.plans`
 to the verifier options and ask the agent to run `sovereign_parallel_repair`.

@@ -13,15 +13,23 @@ const profile = path.join(root, "profile");
 fs.mkdirSync(workspace);
 fs.writeFileSync(path.join(workspace, "hello.txt"), "test workspace\n");
 const config = JSON.parse(fs.readFileSync(path.join(candidate, "resources", "app", "extensions", "sovereign-kilo", "sovereign.local.jsonc"), "utf8").replace(/^\uFEFF/, ""));
-const tag = "sovereign-fixture:1";
+const tag = "gemma4:fixture-99b";
 const local = "gemma4:26b-a4b-it-qat";
-let installed = false; let added = false; const newTag = "fresh-local:1"; const cancelTag = "cancelled-local:1"; let cancelled = false;
+const qwen = "qwen3.5:4b";
+let installed = false; let added = false; const newTag = "fresh-local:1"; const cancelTag = "gemma4:cancelled-1b"; let cancelled = false;
 let pulls = 0;
 let remoteCalls = 0;
+const routes = () => {
+  const log = path.join(root, "kilo-data", "kilo", "log", "opencode.log");
+  return fs.existsSync(log)
+    ? [...fs.readFileSync(log, "utf8").matchAll(/message=stream providerID=(\S+) modelID=(\S+) [^\r\n]+mode=subagent/g)]
+        .map(([, provider, model]) => provider + "/" + model)
+    : [];
+};
 const server = createServer(async (req, res) => {
   if (req.url === "/ollama/api/tags") {
     res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify({ models: [local, ...(installed ? [tag] : []), ...(added ? [newTag] : [])].map(name => ({ name })) }));
+    res.end(JSON.stringify({ models: [local, qwen, ...(installed ? [tag] : []), ...(added ? [newTag] : [])].map(name => ({ name })) }));
     return;
   }
   if (req.url === "/ollama/api/pull") {
@@ -39,6 +47,39 @@ const server = createServer(async (req, res) => {
       if (requested === tag) installed = true; else added = true;
       res.end('{"status":"success"}\n');
     }, 1800);
+    return;
+  }
+  if (req.url === "/ollama/v1/chat/completions") {
+    let raw = "";
+    for await (const part of req) raw += part;
+    const body = JSON.parse(raw);
+    const model = body.model;
+    const messages = body.messages ?? [];
+    const latest = messages.findLastIndex(message => message.role === "user");
+    const child = JSON.stringify(messages[latest]?.content ?? "").includes("HANDOFF_CHILD");
+    const complete = messages.slice(latest + 1).some(message => message.role === "tool");
+    const task = (body.tools ?? []).some(tool => tool.function?.name === "task");
+    const handoff = !child && !complete && task && messages.some(message =>
+      message.role === "user" && JSON.stringify(message.content).includes("HANDOFF_PARENT"),
+    );
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const chunk = (delta, reason) => "data: " + JSON.stringify({
+      id: "local-fixture", object: "chat.completion.chunk", created: 1, model,
+      choices: [{ index: 0, delta, finish_reason: reason }],
+    }) + "\n\n";
+    const next = handoff
+      ? { tool_calls: [{ index: 0, id: "call_handoff", type: "function", function: {
+          name: "task", arguments: JSON.stringify({
+            description: "Confirm handoff model", prompt: "HANDOFF_CHILD", subagent_type: "general", escalate: true,
+          }),
+        } }] }
+      : { content: child ? "HANDOFF_CHILD_DONE" : complete ? "HANDOFF_PARENT_DONE" : "LOCAL_FIXTURE_DONE" };
+    res.end(chunk({ role: "assistant" }, null) + chunk(next, null) + chunk({}, handoff ? "tool_calls" : "stop") + "data: [DONE]\n\n");
+    return;
+  }
+  if (req.url === "/ollama/v1/models") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ object: "list", data: [local, qwen, ...(installed ? [tag] : [])].map(id => ({ id, object: "model" })) }));
     return;
   }
   if (req.url === "/fixture/v1/chat/completions") {
@@ -61,7 +102,8 @@ const server = createServer(async (req, res) => {
   config.provider.ollama.options.baseURL = endpoint + "/ollama/v1";
   config.provider.ollama.models = {
     [local]: config.provider.ollama.models[local],
-    [tag]: { name: "Fixture Local Model" }, [cancelTag]: { name: "Fixture Cancel Model" },
+    [qwen]: config.provider.ollama.models[qwen],
+    [tag]: { name: "Fixture Local Model", tool_call: true }, [cancelTag]: { name: "Fixture Cancel Model" },
   };
   config.provider["fixture-remote"] = {
     npm: "@ai-sdk/openai-compatible", name: "Fixture Remote Provider",
@@ -69,6 +111,7 @@ const server = createServer(async (req, res) => {
     models: { "fixture-chat": { name: "Fixture Remote Chat" } },
   };
   config.indexing.enabled = false;
+  config.permission.task = "allow";
   const configPath = path.join(root, "kilo.json");
   fs.writeFileSync(configPath, JSON.stringify(config));
   const app = await _electron.launch({
@@ -83,6 +126,8 @@ const server = createServer(async (req, res) => {
     await chat.getByRole("heading", { name: "Sovereign Agent", exact: true }).waitFor({ timeout: 65000 });
     const trigger = chat.getByRole("button", { name: /Select model: Gemma 4 26B/ });
     await trigger.click({ timeout: 45000 });
+    assert.equal(await chat.getByRole("treeitem", { name: /Qwen/ }).count(), 0);
+    assert.equal(await chat.getByRole("treeitem", { name: /Fixture Remote Chat/ }).count(), 0);
     const pull = chat.getByRole("button", { name: /Download Fixture Local Model/ });
     await pull.waitFor({ timeout: 18000 });
     const missing = chat.getByRole("treeitem", { name: /Fixture Local Model/ });
@@ -105,18 +150,64 @@ const server = createServer(async (req, res) => {
     console.log("Download progress and installed selection verified");
     await chat.getByRole("button", { name: "Manage providers", exact: true }).waitFor();
     await page.screenshot({ path: path.join(root, "installed.png") });
+    const auto = chat.getByRole("checkbox", { name: "Auto escalation" });
+    assert.equal(await auto.isChecked(), true);
+    const send = async (value, rest) => {
+      const before = routes().length;
+      const prompt = chat.locator("textarea").last();
+      await prompt.fill(value);
+      await prompt.press("Enter");
+      await chat.getByText(rest, { exact: true }).last().waitFor({ timeout: 40000 });
+      for (let retry = 0; routes().length === before && retry < 60; retry++) await page.waitForTimeout(250);
+      assert.equal(routes().length, before + 1);
+    };
+    await chat.getByRole("combobox").press("Escape");
+    await send("HANDOFF_PARENT test with auto on", "HANDOFF_PARENT_DONE");
+    assert.equal(routes().at(-1), "ollama/" + tag, "The strongest installed Gemma received the task.");
+    await trigger.click();
+    await auto.uncheck();
+    await auto.waitFor();
+    await chat.getByRole("combobox").press("Escape");
+    await send("HANDOFF_PARENT test with auto off", "HANDOFF_PARENT_DONE");
+    assert.equal(routes().at(-1), "ollama/" + local, "The child inherited the active Gemma with auto escalation off.");
+    console.log("Real agent routing verified strongest approved model and same-model handoff");
+    await trigger.click();
+    await auto.check();
     assert.equal(await chat.getByText("Kilo Gateway", { exact: true }).count(), 0);
     await chat.getByRole("button", { name: "Add Ollama model" }).click();
     const tagInput = page.locator(".quick-input-widget").filter({visible:true}).locator("input").first();
     await tagInput.fill(newTag); await page.waitForTimeout(450);
     await tagInput.press("Enter"); await page.waitForTimeout(4500);
     if (!(await chat.locator(".model-selector-body").isVisible())) await trigger.click();
-    const searchNew = chat.locator(".model-selector-body input").first();
+    await chat.getByRole("button", { name: "Qwen", exact: true }).click();
+    await chat.getByRole("treeitem", { name: /Qwen 3.5/ }).waitFor();
+    assert.equal(await chat.getByRole("treeitem", { name: /Gemma/ }).count(), 0);
+    await chat.getByRole("button", { name: "Custom", exact: true }).click();
+    await chat.getByText(/Choose models/).click();
+    await chat.getByRole("checkbox", { name: /fresh-local:1/ }).check();
+    await chat.getByRole("checkbox", { name: /Gemma 4 26B/ }).check();
+    await chat.getByRole("checkbox", { name: /Fixture Remote Chat/ }).check();
+    await chat.getByRole("combobox", { name: "Strongest model" }).selectOption("fixture-remote/fixture-chat");
+    await chat.getByRole("button", { name: "Apply models" }).click();
+    if (!(await chat.locator(".model-selector-body").isVisible())) {
+      await chat.getByRole("button", { name: /^Select model/ }).click();
+    }
+    const options = chat.getByText(/Choose models/);
+    if (await options.evaluate(node => node.parentElement.open)) await options.click();
+    const searchNew = chat.locator(".model-selector-search");
     await searchNew.fill(newTag);
     await chat.getByRole("treeitem", { name: /fresh-local:1/ }).and(chat.locator('[aria-disabled="false"]')).waitFor({ timeout: 22000 });
     assert(added);
     console.log("Adding a previously unconfigured Ollama tag installs and lists it");
-    const search = chat.locator(".model-selector-body input").first();
+    await searchNew.fill("Gemma 4 26B");
+    await chat.getByRole("treeitem", { name: /Gemma 4 26B/ }).click();
+    if (!(await trigger.isVisible())) await chat.getByRole("button", { name: /Select: Gemma 4 26B/ }).click();
+    if (await chat.locator(".model-selector-body").isVisible()) await searchNew.press("Escape");
+    await send("HANDOFF_PARENT custom suite", "HANDOFF_PARENT_DONE");
+    assert.equal(routes().at(-1), "fixture-remote/fixture-chat");
+    console.log("Custom used its explicitly designated remote handoff model");
+    await trigger.click();
+    const search = chat.locator(".model-selector-search");
     await search.fill("Fixture Remote Chat");
     await chat.getByRole("treeitem", { name: /Fixture Remote Chat/ }).click({ timeout: 12000 });
     const selected = chat.getByRole("button", { name: /Select model: Fixture Remote Chat/ });

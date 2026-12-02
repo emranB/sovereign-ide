@@ -27,7 +27,7 @@ run_agent() (
   git diff --check HEAD
   cd packages/kilo-vscode
   bun run typecheck
-  bun test tests/unit/tool-input-stream.test.ts tests/unit/session-queue.test.ts tests/unit/ollama-availability.test.ts
+  bun test tests/unit/tool-input-stream.test.ts tests/unit/session-queue.test.ts tests/unit/ollama-availability.test.ts tests/unit/sovereign-routing.test.ts
   bun run bundle
 )
 
