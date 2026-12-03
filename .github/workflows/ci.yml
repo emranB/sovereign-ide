@@ -1,0 +1,24 @@
+name: Checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check release scripts and fixtures
+        run: bash tests/check.sh
+      - name: Run workflow regressions in an isolated container
+        run: |
+          docker run --rm --network none \
+            --mount "type=bind,src=$PWD,dst=/source,readonly" \
+            --workdir /source node:22-bookworm node --test tests/regression/*.test.mjs

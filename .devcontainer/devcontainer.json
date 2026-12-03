@@ -1,6 +1,6 @@
 {
   "name": "Sovereign IDE",
-  "dockerComposeFile": "compose.yaml",
+  "dockerComposeFile": "../compose.yaml",
   "service": "workspace",
   "workspaceFolder": "/workspace",
   "remoteUser": "node",

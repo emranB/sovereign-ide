@@ -26,7 +26,6 @@ if (modelClass === "custom" && customPath) {
   throw new Error("Usage: node release/local-config.mjs [gemma|qwen|custom path/to/models.json]");
 }
 const { permission } = source;
-const { "test/*": integrationFixture, ...edit } = permission.edit;
 
 const { indexing, ...models } = selection;
 const local = {
@@ -34,6 +33,7 @@ const local = {
   small_model: source.small_model,
   memory_model: source.memory_model,
   ...models,
+  agent: source.agent,
   autoupdate: false,
   disabled_providers: source.disabled_providers,
   provider: {
@@ -50,7 +50,7 @@ const local = {
   },
   snapshot: source.snapshot,
   share: source.share,
-  permission: { ...permission, edit },
+  permission,
 };
 
 process.stdout.write(JSON.stringify(local, null, 2) + "\n");

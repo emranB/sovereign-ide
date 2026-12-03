@@ -1,6 +1,6 @@
 [submodule "vscode"]
-	path = vscode
+	path = src/frontend
 	url = https://github.com/emranB/vscode.git
 [submodule "kilo"]
-	path = kilo
+	path = src/backend
 	url = https://github.com/emranB/kilocode.git

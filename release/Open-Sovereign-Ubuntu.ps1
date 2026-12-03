@@ -21,6 +21,44 @@ if (Test-Path -LiteralPath $currentRelease -PathType Leaf) {
 }
 $exe = Join-Path $release 'Sovereign IDE.exe'
 
+if (!$TunnelOnly) {
+    if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Sovereign IDE executable is missing.' }
+
+    $config = Get-Content -LiteralPath (Join-Path $stage 'sovereign.local.jsonc') -Raw | ConvertFrom-Json
+    $config.provider.ollama.options.baseURL = "$endpoint/v1"
+    $remoteConfig = Join-Path $stage 'sovereign.ubuntu.jsonc'
+    [IO.File]::WriteAllText($remoteConfig, ($config | ConvertTo-Json -Depth 20))
+    $prior = $env:KILO_CONFIG
+    $priorContent = $env:KILO_CONFIG_CONTENT
+    $priorBackend = $env:SOVEREIGN_BACKEND_LABEL
+    $priorLauncher = $env:SOVEREIGN_BACKEND_LAUNCHER
+    $priorPeer = $env:SOVEREIGN_BACKEND_PEER
+    try {
+        $env:SOVEREIGN_BACKEND_LABEL = 'Ubuntu Ollama'
+        $env:SOVEREIGN_BACKEND_LAUNCHER = $PSCommandPath
+        $env:SOVEREIGN_BACKEND_PEER = $Peer
+        $env:KILO_CONFIG = $remoteConfig
+        $env:KILO_CONFIG_CONTENT = @{
+            provider = @{ ollama = @{ options = @{ baseURL = "$endpoint/v1" }; models = @{ 'gemma4:12b-it-qat' = @{ limit = @{ context = 12288; output = 2048 } } } } }
+            agent = @{ compaction = @{ options = @{ reasoningEffort = 'none' } } }
+            indexing = @{ ollama = @{ baseUrl = $endpoint } }
+        } | ConvertTo-Json -Depth 10 -Compress
+        $arguments = '--user-data-dir "' + $profile + '"'
+        if ($Folder) {
+            $workspace = (Resolve-Path -LiteralPath $Folder).Path
+            $arguments += ' --new-window "' + $workspace + '"'
+        }
+        Start-Process -FilePath $exe -ArgumentList $arguments
+    } finally {
+        $env:KILO_CONFIG = $prior
+        $env:KILO_CONFIG_CONTENT = $priorContent
+        $env:SOVEREIGN_BACKEND_LABEL = $priorBackend
+        $env:SOVEREIGN_BACKEND_LAUNCHER = $priorLauncher
+        $env:SOVEREIGN_BACKEND_PEER = $priorPeer
+    }
+    return
+}
+
 $inspection = & $ssh -o BatchMode=yes -o ConnectTimeout=8 $peer 'docker container inspect sovereign-ide-ollama-1' | Out-String
 if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the Ollama container on Ubuntu.' }
 $networks = @(($inspection | ConvertFrom-Json)[0].NetworkSettings.Networks.PSObject.Properties.Value)
@@ -57,30 +95,5 @@ $tags = $null
 for ($attempt=0; $attempt -lt 30 -and !$tags; $attempt++) {
     try { $tags = Invoke-RestMethod -Uri "$endpoint/api/tags" -TimeoutSec 2 } catch { Start-Sleep -Milliseconds 350 }
 }
-if (!$tags -and $TunnelOnly) { throw "The Ubuntu tunnel did not return a model inventory." }
-if ($TunnelOnly) { $tags.models | Select-Object -ExpandProperty name; return }
-if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Sovereign IDE executable is missing.' }
-
-$config = Get-Content -LiteralPath (Join-Path $stage 'sovereign.local.jsonc') -Raw | ConvertFrom-Json
-$config.provider.ollama.options.baseURL = "$endpoint/v1"
-$remoteConfig = Join-Path $stage 'sovereign.ubuntu.jsonc'
-[IO.File]::WriteAllText($remoteConfig, ($config | ConvertTo-Json -Depth 20))
-$prior = $env:KILO_CONFIG
-$priorContent = $env:KILO_CONFIG_CONTENT
-try {
-    $env:KILO_CONFIG = $remoteConfig
-    $env:KILO_CONFIG_CONTENT = @{
-        provider = @{ ollama = @{ options = @{ baseURL = "$endpoint/v1" }; models = @{ 'gemma4:12b-it-qat' = @{ limit = @{ context = 12288; output = 4096 } } } } }
-        agent = @{ compaction = @{ options = @{ reasoningEffort = 'none' } } }
-        indexing = @{ ollama = @{ baseUrl = $endpoint } }
-    } | ConvertTo-Json -Depth 10 -Compress
-    $arguments = '--user-data-dir "' + $profile + '"'
-    if ($Folder) {
-        $workspace = (Resolve-Path -LiteralPath $Folder).Path
-        $arguments += ' --new-window "' + $workspace + '"'
-    }
-    Start-Process -FilePath $exe -ArgumentList $arguments
-} finally {
-    $env:KILO_CONFIG = $prior
-    $env:KILO_CONFIG_CONTENT = $priorContent
-}
+if (!$tags) { throw "The Ubuntu tunnel did not return a model inventory." }
+$tags.models | Select-Object -ExpandProperty name

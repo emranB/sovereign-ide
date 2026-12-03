@@ -18,6 +18,7 @@ const local = "gemma4:26b-a4b-it-qat";
 const qwen = "qwen3.5:4b";
 let installed = false; let added = false; const newTag = "fresh-local:1"; const cancelTag = "gemma4:cancelled-1b"; let cancelled = false;
 let pulls = 0;
+let reachable = true;
 let remoteCalls = 0;
 const routes = () => {
   const log = path.join(root, "kilo-data", "kilo", "log", "opencode.log");
@@ -28,6 +29,7 @@ const routes = () => {
 };
 const server = createServer(async (req, res) => {
   if (req.url === "/ollama/api/tags") {
+    if (!reachable) return res.writeHead(503).end();
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ models: [local, qwen, ...(installed ? [tag] : []), ...(added ? [newTag] : [])].map(name => ({ name })) }));
     return;
@@ -115,7 +117,7 @@ const server = createServer(async (req, res) => {
   const configPath = path.join(root, "kilo.json");
   fs.writeFileSync(configPath, JSON.stringify(config));
   const app = await _electron.launch({
-    env: { ...process.env, KILO_CONFIG: configPath, KILO_DISABLE_MODELS_FETCH: "1", XDG_CONFIG_HOME: path.join(root, "kilo-config"), XDG_DATA_HOME: path.join(root, "kilo-data"), KILO_CONFIG_CONTENT: "{}" },
+    env: { ...process.env, KILO_CONFIG: configPath, SOVEREIGN_BACKEND_LABEL: "Ubuntu Ollama", KILO_DISABLE_MODELS_FETCH: "1", XDG_CONFIG_HOME: path.join(root, "kilo-config"), XDG_DATA_HOME: path.join(root, "kilo-data"), KILO_CONFIG_CONTENT: "{}" },
     executablePath: path.join(candidate, "Sovereign IDE.exe"),
     args: ["--user-data-dir=" + profile, "--extensions-dir=" + profile + "/extensions", "--disable-workspace-trust", "--skip-welcome", "--skip-release-notes", workspace],
     timeout: 60000,
@@ -124,6 +126,15 @@ const server = createServer(async (req, res) => {
   try {
     const chat = page.frameLocator('iframe.webview[src*="kilocode.kilo-code"]').frameLocator("iframe#active-frame");
     await chat.getByRole("heading", { name: "Sovereign Agent", exact: true }).waitFor({ timeout: 65000 });
+    await chat.getByText("Backend not connected", { exact: true }).waitFor({timeout: 65000});
+    assert.equal(await chat.getByRole("button", {name: /^Select model/}).count(), 0);
+    await chat.getByRole("button", { name: "Backend connections" }).click();
+    const preview = await page.evaluate(() => ({
+      x: 0, y: 0, width: innerWidth,
+      height: Math.floor(document.querySelector(".part.panel")?.getBoundingClientRect().top || innerHeight * 0.65),
+    }));
+    if (preview.height > 100) await page.screenshot({path: path.join(root, "backend-connections.png"), clip: preview});
+    await chat.getByRole("button", { name: /Ubuntu Ollama Connect/ }).click();
     const trigger = chat.getByRole("button", { name: /Select model: Gemma 4 26B/ });
     await trigger.click({ timeout: 45000 });
     assert.equal(await chat.getByRole("treeitem", { name: /Qwen/ }).count(), 0);
@@ -218,6 +229,21 @@ const server = createServer(async (req, res) => {
     await chat.getByText("Remote provider fixture responded.", { exact: true }).waitFor({ timeout: 40000 });
     assert(remoteCalls > 0);
     console.log("Remote OpenAI-compatible model responded in Windows chat");
+    const backend = chat.getByRole("button", { name: "Backend connections" });
+    await backend.click();
+    await chat.getByRole("button", { name: /Ubuntu Ollama Disconnect/ }).click();
+    await chat.getByText("Backend not connected", { exact: true }).waitFor();
+    assert.equal(await chat.getByRole("button", {name: /^Select model/}).count(), 0);
+    reachable = false;
+    const retry = chat.getByRole("button", { name: /Ubuntu Ollama Connect/ });
+    if (!(await retry.isVisible())) await backend.click();
+    await retry.click();
+    await chat.getByText("Ollama could not be reached. Check the server and retry.").waitFor();
+    assert.equal(await chat.getByRole("button", {name: /^Select model/}).count(), 0);
+    reachable = true;
+    await retry.click();
+    await selected.waitFor();
+    console.log("Disconnect, failed connection and retry verified without exposing a stale model list");
   } catch (error) {
     await page.screenshot({ path: path.join(root, "failure.png") }).catch(() => {});
     throw error;

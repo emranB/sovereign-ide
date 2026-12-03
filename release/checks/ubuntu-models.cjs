@@ -56,6 +56,9 @@ async function run() {
   };
 
   try {
+    await chat.getByText("Backend not connected", { exact: true }).waitFor({timeout: 65000});
+    await chat.getByRole("button", { name: "Backend connections" }).click();
+    await chat.getByRole("button", { name: /Local Ollama Connect/ }).click();
     await chat.getByRole("button", { name: /Select model: Gemma 4 26B/ }).waitFor({ timeout: 65000 });
     await request("TUNNEL_GEMMA_OK", gemma);
     await chat.getByRole("button", { name: /Select model: Gemma 4 26B/ }).click();
