@@ -87,3 +87,5 @@ The December 2026 Windows desktop candidate ran against Ollama 0.40.16 on Ubuntu
 The desktop followed the edited file for all three Gemma tasks and the Qwen firmware and migration tasks. The six live runs did not exercise a cross-tier handoff. A Windows integration check exercised higher-tier handoff, same-model delegation, Custom handoff, and connection recovery with a controlled provider.
 
 The terminal-error observer was corrected before the measured Qwen firmware and migration runs. Those two cases restarted from fresh starters with the same editor, prompts, models, and graders used in the other measured runs. Earlier development attempts are excluded.
+
+The follow-up workbench build restores the Agent tab after restart when its dock is visible. The measured agent, models, fixtures, and grading are the same.

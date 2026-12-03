@@ -35,7 +35,20 @@ const {_electron}=require(process.env.SOVEREIGN_PLAYWRIGHT_PATH || "playwright")
   await part("editor").waitFor({state:"visible"});
   await part("panel").waitFor({state:"visible"});
   assert(await part("sidebar").isVisible());
-  await page.screenshot({path:path.join(root,"restored-after-restart.png")});
+  await page.locator('[data-panel="chat"].sovereign-dock-handle').waitFor({timeout:20000});
+  const search = page.locator('[id="workbench.parts.activitybar"]').getByRole("tab", { name: /^Search/ });
+  await search.click();
+  await page.locator('[data-panel="chat"].sovereign-dock-handle').waitFor({state:"hidden"});
  });
- console.log("Three launches: empty layout persists, restoring layout persists",root);
+ await run(async(page,part,layout)=>{
+  await page.locator('[data-panel="chat"].sovereign-dock-handle').waitFor({timeout:20000});
+  await page.screenshot({path:path.join(root,"restored-after-restart.png")});
+  await layout("Hide Chat");
+  await part("sidebar").waitFor({state:"hidden"});
+ });
+ await run(async(page,part)=>{
+  await part("panel").waitFor({state:"visible"});
+  assert(!(await part("sidebar").isVisible()));
+ });
+ console.log("Five launches: empty layout, Agent startup after Search, and explicit Hide Chat persist",root);
 })().catch(e=>{console.error(e);process.exitCode=1});
