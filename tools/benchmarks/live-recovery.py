@@ -603,8 +603,11 @@ def exercise(
                 elif isolated:
                     if fallback:
                         hints = [event[1:] for event in trace if isinstance(event, tuple) and event[0] == "parallel-hint"]
-                        assert hints[0] == (False, True), hints
-                        assert len(hints) > 1 and all(hint == (True, False) for hint in hints[1:]), hints
+                        # An explicitly requested plan can start before the first model call.
+                        # Offer it once if still pending and suppress the hint after dispatch.
+                        if hints[:1] == [(False, True)]:
+                            hints = hints[1:]
+                        assert hints and all(hint == (True, False) for hint in hints), hints
                     ordered = [
                         item
                         for item in trace

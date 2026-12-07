@@ -18,7 +18,7 @@ The runtime edits files on the machine hosting the workspace. Ollama can run on 
 ## Build and run
 
 1. Clone with `git clone --recurse-submodules https://github.com/emranB/sovereign-ide.git`. Existing checkouts can run `git submodule update --init --recursive`.
-2. On Linux, install Git, Python 3, a C compiler, Docker with Compose, and the Node, pnpm and Bun versions pinned in the component checkouts. Install the workbench dependencies with `pnpm --dir src/frontend install --frozen-lockfile`, then run `bash build.sh`. This builds the Linux and Windows agent binaries and bundles the workbench and extension.
+2. On Linux, install Git, Python 3, a C compiler, Zig (for the Linux sandbox helper), Docker with Compose, and the Node, pnpm and Bun versions pinned in the component checkouts. Install the workbench dependencies with `pnpm --dir src/frontend install --frozen-lockfile`, then run `bash build.sh`. This builds the Linux and Windows agent binaries and bundles the workbench and extension.
 3. For a container backend, run `docker compose up -d --build --wait`. For CPU inference, use `docker compose -f compose.yaml -f compose.cpu.yaml up -d --build --wait`. To deploy the compiled agent, run `bash release/deploy-ubuntu-agent.sh src/backend/packages/opencode/dist/@kilocode/cli-linux-x64/bin`.
 4. Open **Sovereign IDE.exe** from a packaged Windows build and connect to the Ollama endpoint. For the packaged SSH launcher, run `.\run.ps1 -Peer <ssh-alias> -Package <package-directory> -Folder <workspace>`.
 
