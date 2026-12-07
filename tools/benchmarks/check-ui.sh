@@ -2,11 +2,11 @@
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
-  echo "Usage: bash release/check-ui.sh <workbench checkout> <agent checkout> <new bundle directory>" >&2
+  echo "Usage: bash tools/benchmarks/check-ui.sh <workbench checkout> <agent checkout> <new bundle directory>" >&2
   exit 2
 fi
 
-root=$(cd "$(dirname "$0")/.." && pwd -P)
+root=$(cd "$(dirname "$0")/../.." && pwd -P)
 workbench=$(realpath "$1")
 agent=$(realpath "$2")
 output=$(realpath -m "$3")

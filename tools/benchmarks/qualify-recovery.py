@@ -1071,7 +1071,7 @@ def exercise(binary, output, case, archived, ambiguous, review_record=None, debu
         with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as mock:
             threading.Thread(target=mock.serve_forever, daemon=True).start()
             try:
-                config = json.loads(subprocess.check_output(["node", str(ROOT / "release/local-config.mjs")]))
+                config = json.loads(subprocess.check_output(["node", str(ROOT / "src/local-config.mjs")]))
                 config["model"] = config["small_model"] = "ollama/" + state.model
                 config["provider"]["ollama"]["options"]["baseURL"] = f"http://127.0.0.1:{mock.server_port}/v1"
                 config["indexing"]["enabled"] = False

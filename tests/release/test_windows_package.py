@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[2]
-package = run_path(str(ROOT / "release/package-windows.py"))["package"]
+package = run_path(str(ROOT / "src/frontend/scripts/Windows/package.py"))["package"]
 
 
 class WindowsPackageTest(unittest.TestCase):

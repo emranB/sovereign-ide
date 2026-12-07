@@ -70,7 +70,7 @@ def replay(binary, case, out, restart=False, syntax=None):
             self.wfile.write((json.dumps(row)+"\n").encode())
     provider=ThreadingHTTPServer(("127.0.0.1",0),Provider)
     threading.Thread(target=provider.serve_forever,daemon=True).start()
-    cfg=json.loads(subprocess.check_output(["node",str(ROOT/"release/local-config.mjs")]))
+    cfg=json.loads(subprocess.check_output(["node",str(ROOT/"src/local-config.mjs")]))
     cfg["provider"]["ollama"]["options"]["baseURL"]=f"http://127.0.0.1:{provider.server_port}/v1"
     cfg["indexing"]["enabled"]=True
     cfg["indexing"]["ollama"]["baseUrl"]=f"http://127.0.0.1:{provider.server_port}"

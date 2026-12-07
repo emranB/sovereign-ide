@@ -69,7 +69,7 @@ subprocess.run(["git", "init", "-q", str(workspace)], check=True)
 subprocess.run(["git", "-C", str(workspace), "add", "."], check=True)
 
 backend = runpy.run_path(str(suite / "tools/benchmarks/live-recovery.py"))["backend"]
-config = json.loads(subprocess.check_output(["node", str(suite / "release/local-config.mjs")]))
+config = json.loads(subprocess.check_output(["node", str(suite / "src/local-config.mjs")]))
 assert config["indexing"]["enabled"] is True and config["indexing"]["model"] == model
 config["indexing"]["ollama"]["baseUrl"] = upstream
 config["provider"]["ollama"]["options"]["baseURL"] = upstream + "/v1"

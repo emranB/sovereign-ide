@@ -24,7 +24,7 @@ const allowed = {
 const cases = process.env.SOVEREIGN_BENCH_CASES?.split(",") ?? Object.keys(allowed);
 const local = {
   gemma: { primary: "gemma4:e4b-it-q4_K_M", models: ["gemma4:e4b-it-q4_K_M", "gemma4:26b-a4b-it-qat", "gemma4:31b-it-qat"], embedding: "embeddinggemma-2:270m" },
-  qwen: { primary: "qwen3.5:4b", models: ["qwen3.5:4b"], embedding: "qwen3-embedding:sovereign-8k" },
+  qwen: { primary: "qwen3.5:4b", models: ["qwen3.5:4b"], embedding: "qwen3-embedding:0.6b" },
 };
 
 function toolchain() {

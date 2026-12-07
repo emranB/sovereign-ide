@@ -41,7 +41,7 @@ DOCKER
 chmod +x "$tools/cli/kilo" "$tools/docker" "$tools/openssl"
 export PATH="$tools:$PATH"
 export SOVEREIGN_DEPLOY_TEST_DIR="$tools"
-deploy=release/deploy-ubuntu-agent.sh
+deploy=src/backend/scripts/Linux/ubuntu22.04/deploy-agent.sh
 args="$tools/args"
 operations="$tools/operations"
 

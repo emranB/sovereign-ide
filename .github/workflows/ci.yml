@@ -12,6 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          submodules: true
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -36,6 +37,8 @@ jobs:
           node-version: '22'
       - name: Run portable workflow regressions on Windows
         run: node --test tests/regression/*.test.mjs
+      - name: Check Windows launch modes
+        run: python tests/release/test_launch.py
   backend:
     runs-on: ubuntu-latest
     timeout-minutes: 25

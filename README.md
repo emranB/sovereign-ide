@@ -1,31 +1,44 @@
 # Sovereign IDE
 
-Sovereign is a desktop code editor for local models. Open a workspace, select an Ollama endpoint under **Backend connections**, and choose the Gemma, Qwen, or Custom model preset. Follow Agent opens files as the agent works. Review changes in the editor, run project checks, and keep or discard edits.
-
-## How a turn runs
+A desktop code editor for local models. Open a workspace, choose an Ollama endpoint under **Backend connections**, then select a model family. Follow Agent opens the files being edited. Review inline changes in the editor or compare files in Changes.
 
 ```mermaid
 flowchart LR
-    UI[Desktop chat and editor] -->|Prompt and workspace| Agent[Local coding runtime]
-    Agent -->|History and tools| Model[Ollama endpoint]
-    Model -->|Text and tool calls| Agent
-    Agent <-->|Permitted reads, edits and checks| Files[Workspace and checkpoints]
-    Agent -->|Tool results, diffs and status| UI
+    IDE[Desktop editor] -->|Prompt and workspace| Agent[Backend agent]
+    Agent -->|Model request| Ollama[Ollama]
+    Ollama -->|Text and tool calls| Agent
+    Agent <-->|Reads, edits and checks| Workspace[Workspace]
+    Agent -->|Progress and diffs| IDE
 ```
-
-The runtime edits files on the machine hosting the workspace. Ollama can run on the same machine or a reachable server. Gemma starts with E4B and can escalate to 26B and 31B. Custom accepts a base model and up to two escalation models. Set Think Mode and automatic escalation in the model picker.
 
 ## Build and run
 
-1. Clone with `git clone --recurse-submodules https://github.com/emranB/sovereign-ide.git`. Existing checkouts can run `git submodule update --init --recursive`.
-2. On Linux, install Git, Python 3, a C compiler, Zig (for the Linux sandbox helper), Docker with Compose, and the Node, pnpm and Bun versions pinned in the component checkouts. Install the workbench dependencies with `pnpm --dir src/frontend install --frozen-lockfile`, then run `bash build.sh`. This builds the Linux and Windows agent binaries and bundles the workbench and extension.
-3. For a container backend, run `docker compose up -d --build --wait`. For CPU inference, use `docker compose -f compose.yaml -f compose.cpu.yaml up -d --build --wait`. To deploy the compiled agent, run `bash release/deploy-ubuntu-agent.sh src/backend/packages/opencode/dist/@kilocode/cli-linux-x64/bin`.
-4. Open **Sovereign IDE.exe** from a packaged Windows build and connect to the Ollama endpoint. For the packaged SSH launcher, run `.\run.ps1 -Peer <ssh-alias> -Package <package-directory> -Folder <workspace>`.
+Clone with `git clone --recurse-submodules https://github.com/emranB/sovereign-ide.git`. Use the Node and pnpm versions pinned by the frontend, the Bun build pinned in `src/backend/script/kilocode/bun.json`, and the platform build tools for Code - OSS. Linux native builds also need Zig 0.14.0. Container builds require Docker with BuildKit and Compose.
 
-## Source and verification
+| Setup | Ubuntu 22.04 | Windows x64 |
+| --- | --- | --- |
+| Native editor and backend | `./build_and_run.sh` | `.\build_and_run.bat` |
+| Native editor and Docker backend | `./build_and_run.sh --docker=true` | `.\build_and_run.bat --docker=true` |
 
-`src/frontend` contains the workbench. `src/backend` contains the runtime and desktop extension. `src/plugins` handles project verification and isolated workers. `release` contains packaging and deployment. `tests` holds the fixtures and regressions, and `tools/benchmarks` runs and grades them.
+Both launchers detect the host OS. `--docker=false` is the default. The root `build_and_run_docker.sh` and `.bat` are shortcuts for `--docker=true`. Add `--ollama=true` to install or start Ollama alongside the backend. The default uses an existing Ollama service. Download model weights from the IDE's model picker. The agent listens on `127.0.0.1:4096` and Ollama defaults to `127.0.0.1:11434`. Docker mounts this checkout at `/workspace`. Set `SOVEREIGN_GPU=0` for CPU-only Docker inference or `SOVEREIGN_OLLAMA_URL` to use an existing endpoint reachable from the backend.
 
-Run `bash tools/benchmarks/check.sh` on Linux with Docker available. Run `bash tools/benchmarks/check-backend.sh` with the backend dependencies installed. Project checks can be declared in `sovereign.verify.json`, for example `{"success":{"build":"npm run build","test":"npm test"}}`. [Benchmark results](BENCHMARKS.md)
+For separate machines or an existing build, use the component scripts directly:
+
+| Component | Scripts |
+| --- | --- |
+| `src/frontend/scripts` | `build` and `run` build and open the native editor. |
+| `src/backend/scripts` | `build` and `run` manage the native agent. `build.docker` and `run.docker` build and start the container. All four accept `--ollama=true\|false`. |
+
+Use the `.sh` files under `Linux/ubuntu22.04` or the `.ps1` files under `Windows`. A standalone editor runs tools beside its workspace and can use a remote Ollama connection. To stop the container services, run `docker compose -f src/backend/scripts/compose.yaml --profile ollama down`. Model data stays in its Docker volume.
+
+## Models
+
+| Selection | Models |
+| --- | --- |
+| Gemma | E4B, then 26B A4B and 31B QAT. EmbeddingGemma handles indexing and CodeGemma 2B handles completion. |
+| Qwen | Qwen 3.5 4B with Qwen3 Embedding 0.6B. |
+| Custom | Choose a base and up to two escalation models. Other configured choices include Gemma 12B QAT and North Mini Code 1.0 Q4_K_M. |
+
+Run `bash tools/benchmarks/check.sh` for release checks and `bash tools/benchmarks/check-backend.sh` for backend regressions. [Benchmark results](BENCHMARKS.md)
 
 Created by Emran Billah. The component forks retain the upstream license notices for Code - OSS and Kilo Code.

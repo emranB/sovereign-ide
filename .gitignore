@@ -7,3 +7,4 @@ node_modules/
 __pycache__/
 private-wire/
 /.codex-attachments/
+/src/VSCode-*/

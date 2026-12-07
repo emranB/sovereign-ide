@@ -1,0 +1,14 @@
+**
+!src/
+!src/backend/
+!src/backend/**
+!src/plugins/
+!src/plugins/parallel.mjs
+!src/plugins/verify.mjs
+**/.git
+**/.env
+**/.env.*
+**/node_modules
+**/dist
+**/.turbo
+**/.cache

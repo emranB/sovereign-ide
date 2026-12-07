@@ -188,7 +188,7 @@ def replay(binary, output, promote, overflow=False, worker_mode="claim", protect
 
     server=ThreadingHTTPServer(("127.0.0.1",0),Provider)
     threading.Thread(target=server.serve_forever,daemon=True).start()
-    cfg=json.loads(subprocess.check_output(["node",str(ROOT/"release/local-config.mjs")]))
+    cfg=json.loads(subprocess.check_output(["node",str(ROOT/"src/local-config.mjs")]))
     cfg["provider"]["ollama"]["options"]["baseURL"]=f"http://127.0.0.1:{server.server_port}/v1"
     cfg["indexing"]["enabled"]=False
     if worker_mode=="nested":

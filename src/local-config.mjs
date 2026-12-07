@@ -2,16 +2,19 @@ import { readFileSync } from "node:fs";
 
 const source = JSON.parse(readFileSync(new URL("../kilo.jsonc", import.meta.url), "utf8"));
 const [modelClass = "gemma", customPath] = process.argv.slice(2);
-const endpoint = "http://127.0.0.1:11434";
+const endpoint = (process.env.SOVEREIGN_OLLAMA_URL || "http://127.0.0.1:11434").replace(/\/+$/, "");
 
 const configured = process.env.SOVEREIGN_OLLAMA_CONTEXT_LENGTH;
 if (configured !== undefined) {
   const context = Number(configured);
-  if (!Number.isSafeInteger(context) || context <= 2048) {
-    throw new Error("SOVEREIGN_OLLAMA_CONTEXT_LENGTH must be an integer larger than the configured response budget (2048).");
+  if (!Number.isSafeInteger(context) || context < 1) {
+    throw new Error("SOVEREIGN_OLLAMA_CONTEXT_LENGTH must be a positive integer.");
   }
   for (const [name, model] of Object.entries(source.provider.ollama.models)) {
-    if (/^(gemma|qwen)/i.test(name) && model.limit?.output === 2048) model.limit.context = context;
+    if (/^(gemma|qwen)/i.test(name) && model.limit) {
+      model.limit.context = context;
+      model.limit.output = Math.min(model.limit.output, context);
+    }
   }
 }
 const qwen = "ollama/qwen3.5:4b";
@@ -19,7 +22,7 @@ const classes = {
   gemma: {},
   qwen: {
     model: qwen, small_model: qwen, memory_model: qwen,
-    indexing: { provider: "ollama", model: "qwen3-embedding:sovereign-8k", dimension: 1024 },
+    indexing: { provider: "ollama", model: "qwen3-embedding:0.6b", dimension: 1024 },
   },
 };
 let selection;
@@ -34,7 +37,7 @@ if (modelClass === "custom" && customPath) {
 } else if (Object.hasOwn(classes, modelClass) && !customPath) {
   selection = classes[modelClass];
 } else {
-  throw new Error("Usage: node release/local-config.mjs [gemma|qwen|custom path/to/models.json]");
+  throw new Error("Usage: node src/local-config.mjs [gemma|qwen|custom path/to/models.json]");
 }
 const { permission } = source;
 

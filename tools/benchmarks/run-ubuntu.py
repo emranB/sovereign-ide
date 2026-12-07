@@ -139,7 +139,7 @@ def measurements(messages, start_ms):
 
 
 def production_config(ollama):
-    config = json.loads(subprocess.check_output(["node", str(ROOT / "release/local-config.mjs"), "gemma"], text=True))
+    config = json.loads(subprocess.check_output(["node", str(ROOT / "src/local-config.mjs"), "gemma"], text=True))
     indexing = config.get("indexing", {})
     if (config.get("model") != "ollama/" + PRODUCTION_TIERS[0]
             or config.get("memory_model") != config["model"] or config.get("small_model") != config["model"]
