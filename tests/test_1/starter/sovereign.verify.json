@@ -1,0 +1,61 @@
+{
+  "success": {
+    "build": "node --check server.mjs",
+    "test": "node --test smoke.test.mjs",
+    "browser": "node browser.smoke.cjs"
+  },
+  "parallel": {
+    "branches": [
+      {
+        "name": "api",
+        "files": [
+          "server.mjs"
+        ],
+        "context": [
+          "README.md",
+          "smoke.test.mjs",
+          "public/index.html"
+        ],
+        "request": "Implement the API, durable serialized storage, and static file serving in server.mjs per the README. Existing browser assets are owned by another worker."
+      },
+      {
+        "name": "browser",
+        "files": [
+          "public/index.html",
+          "public/app.js",
+          "public/style.css"
+        ],
+        "context": [
+          "README.md",
+          "browser.smoke.cjs"
+        ],
+        "request": "Implement the browser task board against the documented API. Preserve existing IDs. The API worker supplies the implementation independently."
+      }
+    ],
+    "plans": {
+      "api": [
+        "node",
+        "--test",
+        "smoke.test.mjs"
+      ],
+      "browser": [
+        "node",
+        "browser.smoke.cjs",
+        "--stub"
+      ]
+    },
+    "checks": {
+      "gate": [
+        "node",
+        "--test",
+        "smoke.test.mjs"
+      ],
+      "behavior": [
+        "node",
+        "browser.smoke.cjs"
+      ]
+    },
+    "integrationBranch": "browser"
+  },
+  "verifyUnchanged": true
+}

@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readSync, statSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { gemmaTiers, ollamaProposal, runParallelRepair } from "../../src/plugins/parallel.mjs";
+import { failedTestWatchdog, workerCheckEvidence, gemmaTiers, ollamaProposal, runParallelRepair } from "../../src/plugins/parallel.mjs";
 
 const challenges = [
   {
@@ -207,15 +207,16 @@ for (const failure of ["scope", "integration", "workspace", "check-mutation"]) {
     const branches = ["alpha", "beta"].map(name => ({
       name, request: "Update your file", files: [name + ".txt"], context: [],
     }));
+    const success = [process.execPath, "-e", "process.exit(0)"];
     const result = await runParallelRepair({
       directory, scratchHome, branches, model: small, providerID: "ollama", escalation: false,
       checks: {
-        gate: ["true"],
+        gate: success,
         behavior: failure === "check-mutation"
-          ? ["sh", "-c", "printf changed > notes.txt && git add notes.txt"]
-          : [failure === "integration" ? "false" : "true"],
+          ? [process.execPath, "-e", 'require("node:fs").writeFileSync("notes.txt", "changed"); require("node:child_process").execFileSync("git", ["add", "notes.txt"]);']
+          : failure === "integration" ? [process.execPath, "-e", "process.exit(1)"] : success,
       },
-      plans: { alpha: ["true"], beta: ["true"] },
+      plans: { alpha: success, beta: success },
       propose: async ({ task }) => {
         if (failure === "workspace") writeFileSync(join(directory, "notes.txt"), "concurrent\n");
         const path = failure === "scope" && task.name === "alpha" ? "notes.txt" : task.files[0];
@@ -223,12 +224,137 @@ for (const failure of ["scope", "integration", "workspace", "check-mutation"]) {
       },
     });
     assert.equal(result.status, { scope: "branch-failed", integration: "integration-failed", workspace: "workspace-changed", "check-mutation": "integration-failed" }[failure]);
+    if (failure === "check-mutation") assert.match(result.diagnostic, /modified the candidate or its index[\s\S]*Check exited successfully\. Complete output/);
     for (const file of files.slice(0, 2)) assert.equal(readFileSync(join(directory, file), "utf8"), "before\n");
     assert.equal(readFileSync(join(directory, "notes.txt"), "utf8"), failure === "workspace" ? "concurrent\n" : "before\n");
     assert.equal(git("worktree", "list", "--porcelain").toString().split("worktree ").length - 1, 1);
   });
 }
 
+
+test("isolated repair preserves dirty paths and handles a CRLF checkout", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "sovereign-windows-lines-"));
+  t.after(() => rmSync(directory, {recursive: true, force: true}));
+  const git = (...args) => execFileSync("git", args, {cwd: directory, stdio: ["ignore", "pipe", "pipe"]});
+  git("init", "-q");
+  git("config", "core.autocrlf", "true");
+  for (const file of ["alpha.txt", "beta.txt", "notes.txt"]) writeFileSync(join(directory, file), "before\r\n");
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture");
+  writeFileSync(join(directory, "notes.txt"), "keep my edit\r\n");
+  const branches = ["alpha", "beta"].map(name => ({
+    name, request: "Update your file", files: [name + ".txt"], context: [],
+  }));
+  const check = [process.execPath, "-e", "process.exit(0)"];
+  const options = {
+    directory, scratchHome: tmpdir(), branches, model: small, providerID: "ollama", escalation: false,
+    checks: {gate: check, behavior: check},
+    plans: {alpha: check, beta: check},
+    propose: async ({task}) => ({files: [{path: task.files[0], content: "after\n"}]}),
+  };
+  writeFileSync(join(directory, "alpha.txt"), "user's own edit\r\n");
+  await assert.rejects(runParallelRepair(options), /clean checkout of the claimed path/);
+  assert.equal(readFileSync(join(directory, "alpha.txt"), "utf8"), "user's own edit\r\n");
+  git("restore", "--worktree", "--", "alpha.txt");
+  assert.equal((await runParallelRepair(options)).status, "passed");
+  assert.equal(readFileSync(join(directory, "alpha.txt"), "utf8").trimEnd(), "after");
+  assert.equal(readFileSync(join(directory, "beta.txt"), "utf8").trimEnd(), "after");
+  assert.equal(readFileSync(join(directory, "notes.txt"), "utf8"), "keep my edit\r\n");
+  assert.equal(git("worktree", "list", "--porcelain").toString().split("worktree ").length - 1, 1);
+});
+
+
+test("retain a verified worker patch and combine it with a repaired parent candidate", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "sovereign-retained-"));
+  t.after(() => rmSync(directory, {recursive: true, force: true}));
+  const git = (...args) => execFileSync("git", args, {cwd: directory, stdio: ["ignore", "pipe", "pipe"]});
+  const files = ["api.txt", "browser.txt", "notes.txt"];
+  git("init", "-q");
+  git("config", "core.autocrlf", "true");
+  for (const file of files) writeFileSync(join(directory, file), "before\r\n");
+  git("add", ...files);
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture");
+  const branches = ["api", "browser"].map(name => ({
+    name, request: "Update your file", files: [name + ".txt"], context: [],
+  }));
+  const verify = (...paths) => [process.execPath, "-e",
+    "const fs = require('node:fs'); if (process.argv.slice(1).some(p => fs.readFileSync(p,'utf8').trim() !== 'after')) process.exit(1)", ...paths];
+  const options = {
+    directory, scratchHome: tmpdir(), branches, model: small, providerID: "ollama", escalation: false,
+    checks: {gate: verify("api.txt", "browser.txt"), behavior: verify("api.txt", "browser.txt")},
+    plans: {api: verify("api.txt"), browser: verify("browser.txt")},
+  };
+  let retained;
+  const first = await runParallelRepair({
+    ...options,
+    propose: async ({task}) => ({files: [{path: task.files[0], content: task.name === "browser" ? "after\n" : "wrong\n"}]}),
+    retain: entries => { retained = entries; },
+  });
+  assert.equal(first.status, "branch-failed");
+  assert.deepEqual(retained.map(entry => entry.branch), ["browser"]);
+  assert.equal(readFileSync(join(directory, "browser.txt"), "utf8"), "before\r\n");
+  const resume = {
+    ...options, retained,
+    propose: async () => { assert.fail("Resuming a parent candidate should not call a model"); },
+  };
+  assert.equal((await runParallelRepair(resume)).status, "branch-failed");
+  writeFileSync(join(directory, "api.txt"), "after\n");
+  writeFileSync(join(directory, "notes.txt"), "user edit\n");
+  writeFileSync(join(directory, "browser.txt"), "user browser edit\n");
+  assert.equal((await runParallelRepair(resume)).status, "workspace-changed");
+  assert.equal(readFileSync(join(directory, "browser.txt"), "utf8"), "user browser edit\n");
+  git("restore", "--worktree", "--", "browser.txt");
+  assert.equal((await runParallelRepair(resume)).status, "passed");
+  assert.deepEqual(files.map(file => readFileSync(join(directory, file), "utf8").trimEnd()), ["after", "after", "user edit"]);
+  assert.equal(git("worktree", "list", "--porcelain").toString().split("worktree ").length - 1, 1);
+});
+
+test("restarted workers check changed scopes read-only and apply only verified independent changes", async t => {
+  for (const result of ["passed", "parent-failed", "concurrent", "integration-failed", "all-changed"]) {
+    await t.test(result, async t => {
+      const directory = mkdtempSync(join(tmpdir(), "parallel-restart-"));
+      t.after(() => rmSync(directory, { recursive: true, force: true }));
+      const git = (...args) => execFileSync("git", args, {cwd: directory});
+      const put = (name, contents) => writeFileSync(join(directory, name + ".txt"), contents);
+      for (const name of ["meter", "scale"]) put(name, "initial");
+      git("init", "-q");
+      git("add", ".");
+      git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Base");
+      put("meter", "staged parent change");
+      git("add", "meter.txt");
+      const working = result === "parent-failed" ? "still failing" : "verified parent change";
+      put("meter", working);
+      if (result === "all-changed") put("scale", "calibrated");
+      const check = (path, value) => [process.execPath, "-e",
+        "process.exit(require('fs').readFileSync(process.argv[1],'utf8') === process.argv[2] ? 0 : 1)", path, value];
+      const events = [], proposed = [];
+      let retained = [];
+      const state = await runParallelRepair({
+        directory, scratchHome: tmpdir(), model: small, providerID: "ollama", protectChangedScopes: true,
+        branches: ["meter", "scale"].map(name => ({name, files: [name + ".txt"], request: "Calibrate the module", context: []})),
+        plans: {meter: check("meter.txt", "verified parent change"), scale: check("scale.txt", "calibrated")},
+        checks: {gate: check("meter.txt", "verified parent change"), behavior: check("scale.txt", result === "integration-failed" ? "impossible" : "calibrated")},
+        integrationBranch: "meter",
+        report: event => events.push(event),
+        retain: entries => { retained = entries; },
+        propose: async ({ task }) => {
+          proposed.push(task.name);
+          if (result === "concurrent") put("meter", "newer parent change");
+          return {files: [{path: task.files[0], content: "calibrated"}]};
+        },
+      });
+      assert.deepEqual(proposed, result === "all-changed" ? [] : ["scale"]);
+      assert.equal(git("show", ":meter.txt").toString(), "staged parent change");
+      assert.equal(readFileSync(join(directory, "meter.txt"), "utf8"), result === "concurrent" ? "newer parent change" : working);
+      const expected = {passed: "passed", "parent-failed": "branch-failed", concurrent: "workspace-changed",
+        "integration-failed": "integration-failed", "all-changed": "workspace-changed"};
+      assert.equal(state.status, expected[result]);
+      assert.equal(events.filter(e => e.phase === "applied").length, result === "passed" ? 1 : 0);
+      assert.deepEqual(retained.map(e => e.branch), result === "parent-failed" ? ["scale"] : []);
+      assert.equal(readFileSync(join(directory, "scale.txt"), "utf8"), ["passed", "all-changed"].includes(result) ? "calibrated" : "initial");
+    });
+  }
+});
 
 async function serveOllama(t, handle) {
   const server = createServer((request, response) => {
@@ -286,6 +412,198 @@ test("Ollama proposals reject disconnects, model errors, and generation limits",
   for (const [, error] of cases) await assert.rejects(requestProposal(url), error);
 });
 
+test("adaptive isolated proposal retries only confirmed reasoning cutoffs and retains the branch contract", async t => {
+  const wire = [];
+  const first = "Compare both public checks before editing.";
+  const second = "Another unfinished analysis.";
+  const proposal = { files: [{ path: "demo.mjs", content: "export const value = 2;" }] };
+  const url = await serveOllama(t, async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    wire.push(JSON.parse(Buffer.concat(chunks)));
+    const thought = [first, second][wire.length - 1];
+    response.end(JSON.stringify(thought
+      ? { message: { thinking: thought, content: '{"files":[{"path":"partial' }, done: true, done_reason: "length" }
+      : { message: { content: JSON.stringify(proposal) }, done: true, done_reason: "stop" }));
+  });
+  const notices = [];
+  const options = { url, model: large, think: true, thinkingPolicy: {}, onCutoff: reason => notices.push(reason),
+    task: { request: "Fix demo", files: ["demo.mjs"] }, files: { "demo.mjs": "old" },
+    diagnostic: "check failed", recovery: { planRevision: "previous-plan" } };
+  assert.deepEqual(await ollamaProposal(options), proposal);
+  assert.deepEqual(await ollamaProposal(options), proposal);
+  assert.deepEqual(wire.map(row => [row.think, row.options.num_predict]), [[true,4096],[true,4096],[false,3072],[false,3072]]);
+  assert.deepEqual(notices, ["continue-thinking","complete-proposal"]);
+  assert.deepEqual(wire[1].messages[2], {role: "assistant", thinking: first, content: '{"files":[{"path":"partial'});
+  for (const row of wire) {
+    assert.deepEqual(row.messages.slice(0, 2), wire[0].messages);
+    assert.deepEqual(row.format, wire[0].format);
+    assert.doesNotMatch(JSON.stringify(row), /Another unfinished analysis/);
+  }
+  for (const row of wire.slice(2)) assert.equal(row.messages.some(message => message.thinking), false);
+});
+
+test("continues exact worker JSON through multiple visible fragments without rewriting earlier files", async t => {
+  const home = mkdtempSync(join(tmpdir(), "worker-fragments-"));
+  t.after(() => rmSync(home, {recursive: true, force: true}));
+  let first = JSON.stringify({files: [{path: "left.txt", content: "completed 🧪\n"}, {path: "right.txt", content: "line "}]}).slice(0, -4);
+  let paths = ["left.txt", "right.txt"];
+  const captured = process.env.SOVEREIGN_WORKER_FRAGMENT_RECEIPT;
+  if (captured) {
+    first = readFileSync(captured, "utf8").trim().split("\n").map(line => JSON.parse(line).message?.content ?? "").join("");
+    const path = /^\{"files":\[\{"path":("(?:[^"\\]|\\.)*")/.exec(first);
+    assert.ok(path, "a recorded cutoff must have entered a file body");
+    paths = [JSON.parse(path[1])];
+  }
+  const pieces = [first, "record", "\\u0", "020résumé ", "finished", '"}]}'];
+  const expected = JSON.parse(pieces.join(""));
+  const requests = [], receipts = [], raw = [];
+  const url = await serveOllama(t, async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const call = JSON.parse(Buffer.concat(chunks));
+    const step = requests.length;
+    const prior = pieces.slice(0, step).join("");
+    const cursor = Array.from(prior).slice(-128).join("");
+    requests.push(call);
+    if (step) {
+      assert.equal(call.format, undefined);
+      assert.equal(call.messages[1].content, requests[0].messages[1].content);
+      assert.ok(call.messages.at(-1).content.endsWith("\n" + cursor));
+      assert.ok(call.messages.at(-1).content.includes("byte " + Buffer.byteLength(prior) + "."));
+    }
+    const finish = [2, pieces.length - 1].includes(step) ? "stop" : "length";
+    const body = JSON.stringify({message: {content: cursor + pieces[step]}, done: true, done_reason: finish,
+      prompt_eval_count: 23500, eval_count: 100});
+    raw.push(body);
+    response.end(body);
+  });
+  const result = await ollamaProposal({url, model: medium, think: true, thinkingPolicy: {}, contextWindow: 32768,
+    receiptHome: home, onReceipt: receipt => receipts.push(receipt), task: {request: "Complete the two adapters", files: paths},
+    files: Object.fromEntries(paths.map(path => [path, "unchanged"])), diagnostic: ""});
+  assert.deepEqual(result, expected);
+  assert.equal(requests.length, pieces.length);
+  assert.ok(requests.every(call => call.options.num_ctx === 32768 && call.options.num_predict === 4096 && call.think));
+  assert.deepEqual(receipts.map(r => r.jsonComplete), [false, false, false, false, false, true]);
+  for (const [i, receipt] of receipts.entries()) assert.equal(readFileSync(receipt.outputPath, "utf8"), raw[i]);
+});
+
+test("an invalid continuation cursor preserves every receipt and refuses unconfirmed worker bytes", async t => {
+  const home = mkdtempSync(join(tmpdir(), "worker-cursor-"));
+  t.after(() => rmSync(home, {recursive: true, force: true}));
+  const requests = [], receipts = [];
+  const url = await serveOllama(t, async (request, response) => {
+    const bytes = [];
+    for await (const chunk of request) bytes.push(chunk);
+    requests.push(JSON.parse(Buffer.concat(bytes)));
+    const first = requests.length === 1;
+    response.end(JSON.stringify({message: {content: first ? '{"files":[{"path":"sample.txt","content":"original' : 'an unrelated restart'},
+      done: true, done_reason: first ? "length" : "stop"}));
+  });
+  await assert.rejects(ollamaProposal({url, model: medium, think: true, thinkingPolicy: {}, receiptHome: home,
+    task: {request: "Complete sample", files: ["sample.txt"]}, files: {"sample.txt": "original"}, onReceipt: r => receipts.push(r)}),
+    /no progress at UTF-8 byte/);
+  assert.deepEqual(requests.map(r => r.think), [true, true, false]);
+  assert.ok(receipts.every(r => r.transportComplete && !r.jsonComplete && statSync(r.outputPath).size === r.outputBytes));
+});
+
+test("an assembled proposal is still rejected atomically when a later file crosses ownership", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "worker-fragment-scope-"));
+  t.after(() => rmSync(directory, {recursive: true, force: true}));
+  const git = (...args) => execFileSync("git", args, {cwd: directory, stdio: "ignore"});
+  for (const filename of ["left", "right", "outside"]) writeFileSync(join(directory, filename), "original");
+  git("init", "-q"); git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Base");
+  const events = [];
+  const url = await serveOllama(t, async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    const [path] = JSON.parse(body.messages[1].content).allowedPaths;
+    const prefix = '{"files":[{"path":"left","content":"candidate';
+    const partial = path === "left" && !!body.format;
+    const content = path === "right" ? JSON.stringify({files:[{path, content:"right candidate"}]})
+      : partial ? prefix : prefix + '"},{"path":"outside","content":"unowned"}]}';
+    response.end(JSON.stringify({message:{content}, done:true, done_reason:partial ? "length" : "stop"}));
+  });
+  const ok = [process.execPath, "-e", "process.exit(0)"];
+  const result = await runParallelRepair({directory, scratchHome: tmpdir(), url, providerID: "ollama", model: small,
+    escalation: false, branches:["left","right"].map(name => ({name, request:"Update the assigned file", files:[name],context:[]})),
+    plans:{left:ok,right:ok},checks:{gate:ok,behavior:ok},report:event=>events.push(event)});
+  assert.equal(result.status, "branch-failed");
+  assert.match(result.branches.find(branch => branch.branch === "left").diagnostic, /outside this branch/);
+  assert.ok(events.some(event => event.phase === "proposal-cutoff" && event.reason === "continue-proposal"));
+  assert.ok(!events.some(event => event.phase === "applied"));
+  for (const name of ["left", "right", "outside"]) assert.equal(readFileSync(join(directory, name), "utf8"), "original");
+});
+
+test("an isolated branch applies and verifies only its complete response after bounded thinking", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "parallel-cutoff-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, {cwd: directory, stdio: "ignore"});
+  git("init", "-q");
+  for (const file of ["a", "b"]) writeFileSync(join(directory, file), "starter");
+  git("add", ".");
+  git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","Initial");
+  const wire = [];
+  const events = [];
+  const url = await serveOllama(t, async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    const file = JSON.parse(body.messages[1].content).allowedPaths[0];
+    const attempt = wire.filter(row => row.file === file).length;
+    wire.push({file, think: body.think, budget:body.options.num_predict});
+    const incomplete = file === "a" && [1,2].includes(attempt);
+    const message = incomplete ? { thinking: "Inspect the current contract.", content: '{"files":[{"path":"b","content":"partial' } :
+      { content: JSON.stringify({files:[{path:file,content:file === "a" && attempt === 0 ? "fails" : "fixed"}]}) };
+    response.end(JSON.stringify({message,done:true,done_reason:incomplete ? "length" : "stop"}));
+  });
+  const command = file => [process.execPath, "-e", "process.exit(require('fs').readFileSync(process.argv[1],'utf8')==='fixed'?0:1)",file];
+  const results = await runParallelRepair({thinkModeEnabled:()=>true,directory,scratchHome:tmpdir(),url,providerID:"ollama",model:small,escalation:false,
+    branches:["a","b"].map(file=>({name:file,files:[file],context:[],request:"Repair " + file})),
+    plans:{a:command("a"), b:command("b")},checks:{gate:command("a"),behavior:command("b")},report:event=>events.push(event)});
+  assert.equal(results.status,"passed",JSON.stringify(results));
+  assert.deepEqual(wire.filter(row=>row.file==="a").map(row=>[row.think,row.budget]),[[false,3072],[true,4096],[true,4096],[false,3072]]);
+  assert.deepEqual(wire.filter(row=>row.file==="b").map(row=>row.think),[false]);
+  const cutoffs=events.filter(event=>event.phase==="proposal-cutoff");
+  assert.deepEqual(cutoffs.map(event=>event.reason),["continue-thinking","complete-proposal"]);
+  assert.ok(cutoffs[0].snapshot && cutoffs[0].snapshot===cutoffs[1].snapshot);
+  for (const file of ["a","b"]) assert.equal(readFileSync(join(directory,file),"utf8"),"fixed");
+});
+
+test("isolated cutoffs respect explicit thinking, available context and real stream completion", async t => {
+  const requests = [];
+  let next = { done: true, done_reason: "length", message: { thinking: "old thought" } };
+  const url = await serveOllama(t, async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    requests.push(body);
+    response.end(JSON.stringify(next));
+    if (next.prompt_eval_count) next = {done:true,done_reason:"stop",message:{content:'{"files":[{"path":"x","content":"ok"}]}'}};
+  });
+  const options = { url, model: small, think: true, task: { request: "Repair", files: ["x"] }, files: { x: "old" } };
+  await assert.rejects(ollamaProposal(options), /generation limit/);
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].options.num_predict,3072);
+  next = { done: false, message: {thinking:"disconnect"} };
+  await assert.rejects(ollamaProposal({...options,thinkingPolicy:{}}), /disconnected/);
+  next = {done:true, done_reason:"length",prompt_eval_count:200,message:{content:'{"files":['}};
+  assert.equal((await ollamaProposal({...options,thinkingPolicy:{}})).files[0].content,"ok");
+  assert.equal(requests.length,4);
+  assert.equal(requests[3].messages[2].content,'{"files":[');
+  next = { done:true, done_reason:"length",prompt_eval_count:7400,message:{thinking:"long thought ".repeat(800)} };
+  const notices = [];
+  const value = await ollamaProposal({...options,thinkingPolicy:{},onCutoff:reason=>notices.push(reason)});
+  assert.equal(value.files[0].content,"ok");
+  assert.deepEqual(notices,["continuation-exceeds-context"]);
+  assert.equal(requests.length,6);
+  assert.equal(requests[5].think,false);
+  assert.equal(requests[5].messages.some(message=>message.thinking),false);
+  assert.deepEqual(requests[5].messages.slice(0,2),requests[4].messages);
+});
+
 test("Ollama proposals can be canceled while waiting for headers", async t => {
   const controller = new AbortController();
   let arrived;
@@ -324,13 +642,15 @@ test("parallel repair gates behavior on the contract and skips an unchanged fail
   const ok = [process.execPath, "-e", "void 0"];
   const branches = ["alpha", "beta"].map(name => ({ name, request: "Edit your file", files: [name + ".txt"], context: [] }));
   const events = [];
+  const thinking = [];
   const models = new Set([small, medium, large]);
   const result = await runParallelRepair({
-    directory, scratchHome: root, branches, model: small, providerID: "ollama", escalation: true,
+    directory, scratchHome: root, branches, model: small, providerID: "ollama", escalation: true, thinkModeEnabled:()=>true,
     checks: { gate: ok, behavior: ok }, plans: { alpha: behavior, beta: ok }, contracts: { alpha: contract },
     installed: async () => models,
-    propose: async ({ task, model, diagnostic }) => {
+    propose: async ({ task, model, diagnostic, think }) => {
       if (task.name === "beta") return { files: [{ path: "beta.txt", content: "correct\n" }] };
+      thinking.push([model, think]);
       if (model !== small) assert.match(diagnostic, /Accepted jobs did not drain/);
       if (model === medium) return { files: [{ path: "beta.txt", content: "out of scope\n" }] };
       if (model === large) assert.match(diagnostic, /Proposed path "beta.txt" is outside this branch. Allowed paths: alpha.txt/);
@@ -341,6 +661,465 @@ test("parallel repair gates behavior on the contract and skips an unchanged fail
   assert.equal(result.status, "passed", JSON.stringify(result));
   assert.equal(readFileSync(mark, "utf8"), "contract\ncontract\nbehavior\n");
   assert.deepEqual(events.filter(event => event.branch === "alpha" && event.phase === "failed").map(event => event.reason),
-    ["verification", "unchanged", "worker-error"]);
+    ["verification", "unchanged", "worker-error", "worker-error"]);
+  assert.deepEqual(thinking, [[small, false], [small, true], [medium, false], [medium, true], [large, false]]);
   assert.deepEqual(result.branches, [{ branch: "alpha", model: large }, { branch: "beta", model: small }]);
+});
+
+function checkFixture(t) {
+  const root = mkdtempSync(join(tmpdir(), "isolated-check-"));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  const directory = join(root, "checkout");
+  mkdirSync(directory);
+  const git = (...args) => execFileSync("git", args, {cwd: directory, stdio: "ignore"});
+  git("init", "-q");
+  git("config", "core.autocrlf", "false");
+  for (const file of ["alpha", "beta"]) writeFileSync(join(directory, file), "original");
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Initial");
+  const ok = [process.execPath, "-e", "void 0"];
+  return {
+    directory, scratchHome: root, receiptHome: join(root, "receipts"), providerID: "ollama", model: small, escalation: false,
+    branches: ["alpha", "beta"].map(file => ({name:file, files:[file], context:[], request:"Edit " + file})),
+    plans: {alpha:ok, beta:ok}, checks: {gate:ok, behavior:ok},
+    propose: async ({task}) => ({files:[{path:task.files[0], content:"fixed"}]}),
+  };
+}
+
+test("a rejected branch check reports both workspace side effects and the failed command", async t => {
+  const fixture = checkFixture(t);
+  fixture.plans.alpha = [process.execPath, "-e",
+    'require("fs").writeFileSync("audit record.txt", "temp"); throw new Error("invalid stored quantity")'];
+  const events = [];
+  const result = await runParallelRepair({...fixture, report: e => events.push(e)});
+  assert.equal(result.status, "branch-failed");
+  const failure = result.branches.find(branch => branch.branch === "alpha");
+  const receipt = events.find(e => e.phase === "check-output" && e.reason.includes('"alpha"'));
+  assert.match(failure.diagnostic, /modified the candidate/);
+  assert.ok(failure.diagnostic.includes('Untracked paths created: ["audit record.txt"]'), failure.diagnostic);
+  assert.match(failure.diagnostic, /Error: invalid stored quantity/);
+  assert.ok(failure.diagnostic.includes(receipt.outputPath));
+  assert.equal(readFileSync(receipt.outputPath).length, receipt.outputBytes);
+  assert.equal(existsSync(join(fixture.directory, "audit record.txt")), false);
+});
+
+test("verbose isolated checks retain complete pageable stdout and stderr after worktree cleanup", async t => {
+  const fixture = checkFixture(t);
+  const lines = "A".repeat(79) + "\n";
+  const firstPage = lines.repeat(1600);
+  const lastPage = lines.replaceAll("A", "B").repeat(1600);
+  const original = firstPage + "middle marker\n" + lastPage + "final marker\n";
+  const writer = [
+    'const fs = require("node:fs");',
+    'fs.writeSync(1, ("A".repeat(79) + "\\n").repeat(1600));',
+    'fs.writeSync(2, "middle marker\\n");',
+    'fs.writeSync(1, ("B".repeat(79) + "\\n").repeat(1600));',
+    'fs.writeSync(2, "final marker\\n");',
+  ].join("\n");
+  const events = [];
+  fixture.plans.alpha = [process.execPath, "-e", writer];
+  fixture.checks.behavior = [process.execPath, "-e", writer + "\nprocess.exitCode = 3;"];
+  const result = await runParallelRepair({...fixture, report:event => events.push(event)});
+  assert.equal(result.status, "integration-failed");
+  assert.match(result.diagnostic, /exit 3/);
+  assert.match(result.diagnostic, /final marker/);
+  assert.ok(result.diagnostic.length < 3200);
+  const rows = events.filter(event => event.phase === "check-output" && event.outputBytes === Buffer.byteLength(original));
+  assert.deepEqual(rows.map(row=>row.passed), [true, false]);
+  assert.notEqual(rows[0].outputPath, rows[1].outputPath);
+  assert.ok(result.diagnostic.includes(rows[1].outputPath));
+  for (const row of rows) {
+    assert.ok(row.outputPath.startsWith(join(fixture.receiptHome, "tool_")));
+    assert.equal(readFileSync(row.outputPath, "utf8"), original);
+    const fd = openSync(row.outputPath, "r");
+    try {
+      const page = Buffer.alloc(14);
+      assert.equal(readSync(fd, page, 0, page.length, Buffer.byteLength(firstPage)), 14);
+      assert.equal(page.toString(), "middle marker\n");
+    } finally { closeSync(fd); }
+  }
+});
+
+test("cancelling an isolated check releases its descendant and retains output", async t => {
+  const fixture = checkFixture(t);
+  const ready = join(fixture.scratchHome, "ready.json");
+  const listener = 'const net=require("net"),fs=require("fs");const s=net.createServer();' +
+    's.listen(0,"127.0.0.1",()=>{fs.writeSync(1,"child listening\\n");fs.writeFileSync(process.argv[1],JSON.stringify(s.address().port));});';
+  fixture.plans.alpha = [process.execPath,"-e",
+    'require("node:child_process").spawn(process.execPath,["-e",process.argv[1],process.argv[2]],{stdio:"inherit"});',
+    listener, ready];
+  const abort = new AbortController();
+  const events = [];
+  const done = assert.rejects(runParallelRepair({...fixture,signal:abort.signal, report:event=>events.push(event)}), {name:"AbortError"});
+  try {
+    for (let count = 0; count < 200 && !existsSync(ready); count++) await wait(25);
+    assert.ok(existsSync(ready), "owned server started");
+  } finally { abort.abort(); await done; }
+  const server = createServer();
+  server.listen(JSON.parse(readFileSync(ready, "utf8")), "127.0.0.1");
+  await once(server,"listening");
+  await new Promise(resolve => server.close(resolve));
+  const stopped = events.find(event => event.phase === "check-output" && event.diagnostic.includes("cancelled"));
+  assert.ok(stopped);
+  assert.equal(readFileSync(stopped.outputPath,"utf8"),"child listening\n");
+  assert.equal(readFileSync(join(fixture.directory,"alpha"),"utf8"),"original");
+});
+
+test("effective worker windows preserve the original inputs and partial output through same-tier continuation", async t => {
+  const caseDir = process.env.SOVEREIGN_WORKER_WINDOW_CASE;
+  let samples = [small, medium].map((model, i) => ({
+    model, inputTokens: 6500 + i * 1200, outputTokens: 3400,
+    original: {request: "Update the bounded queue", allowedPaths: ["queue.mjs"],
+      files: [{path: "queue.mjs", text: "// queue entry\n".repeat(1600)}], previousFailure: "queue did not drain"},
+  }));
+  if (caseDir) {
+    const wire = readFileSync(join(caseDir, "..", "private-wire", "test1.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line).generation);
+    const log = readFileSync(join(caseDir, "backend.log"), "utf8");
+    samples = [...log.matchAll(/phase=generation-timing branch=\S+ model=(\S+) timing=(\{[^\n}]+\})/g)].flatMap(([, model, raw]) => {
+      const timing = JSON.parse(raw);
+      if (timing.finish !== "length") return [];
+      const matches = wire.filter(body => body?.model === model && body.think === true && body.format?.properties?.files &&
+        body.messages.length === 2 && body.options.num_predict === timing.outputTokens);
+      assert.equal(matches.length, 1, "each measured cutoff must identify its original wire request");
+      return [{model, ...timing, original: JSON.parse(matches[0].messages[1].content)}];
+    });
+    assert.deepEqual(samples.map(row => row.model), [small, medium]);
+  }
+  const directory = mkdtempSync(join(tmpdir(), "parallel-wire-"));
+  t.after(() => rmSync(directory, {recursive: true, force: true}));
+  for (const {model, inputTokens, outputTokens, original} of samples) {
+    const drafts = {thinking: "reason ".repeat(Math.ceil(outputTokens * 4 / 7)), content: '{"files":['};
+    const proposal = {files: [{path: original.allowedPaths[0], content: "complete candidate"}]};
+    const requests = [], receipts = [], bodies = [];
+    const url = await serveOllama(t, async (request, response) => {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      requests.push(JSON.parse(Buffer.concat(chunks)));
+      const event = requests.length === 1
+        ? {done: true, done_reason: "length", message: drafts, prompt_eval_count: inputTokens, eval_count: outputTokens}
+        : {done: true, done_reason: "stop", message: {content: JSON.stringify(proposal)}};
+      bodies.push(Buffer.from(JSON.stringify(event) + "\n"));
+      response.end(bodies.at(-1));
+    });
+    const value = await ollamaProposal({url, model, think: true, thinkingPolicy: {}, contextWindow: 32768,
+      receiptHome: directory, onReceipt: receipt => receipts.push(receipt),
+      task: {request: original.request, files: original.allowedPaths},
+      files: Object.fromEntries(original.files.map(row => [row.path, row.text])),
+      diagnostic: original.previousFailure, recovery: original.recovery});
+    assert.deepEqual(value, proposal);
+    assert.deepEqual(requests.map(body => [body.model, body.think, body.options.num_ctx, body.options.num_predict]),
+      [[model, true, 32768, 4096], [model, true, 32768, 4096]]);
+    assert.deepEqual(JSON.parse(requests[0].messages[1].content), original);
+    assert.deepEqual(requests[1].messages.slice(0, 2), requests[0].messages);
+    assert.deepEqual(requests[1].messages[2], {role: "assistant", ...drafts});
+    assert.deepEqual(receipts.map(row => [row.finish, row.transportComplete, row.streamComplete, row.jsonComplete]),
+      [["length", true, true, false], ["stop", true, true, true]]);
+    for (const [i, receipt] of receipts.entries()) {
+      assert.equal(receipt.outputBytes, bodies[i].length);
+      assert.deepEqual(readFileSync(receipt.outputPath), bodies[i]);
+      if (process.platform !== "win32") assert.equal(statSync(receipt.outputPath).mode & 0o777, 0o600);
+    }
+  }
+});
+
+test("an unparseable or oversized stream retains all received bytes without accepting a proposal", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "parallel-rejected-"));
+  t.after(() => rmSync(directory, {recursive: true, force: true}));
+  for (const [body, pattern] of [
+    ["broken\n" + "suffix\n".repeat(34), /JSON|Unexpected/],
+    ["x".repeat(1024 * 1024 + 375) + "\nlast bytes\n", /response limit/],
+    ['{"message":{"content":"partial"},"done":false}\n', /disconnected/],
+  ]) {
+    const url = await serveOllama(t, async (request, response) => {
+      request.resume();
+      response.write(body.slice(0, 16));
+      response.end(body.slice(16));
+    });
+    const receipts = [];
+    await assert.rejects(ollamaProposal({url, model: small, task: {request: "update", files: ["a"]}, files: {a: "old"},
+      receiptHome: directory, onReceipt: receipt => receipts.push(receipt)}), pattern);
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].jsonComplete, false);
+    assert.equal(receipts[0].streamComplete, false);
+    assert.equal(receipts[0].outputBytes, Buffer.byteLength(body));
+    assert.equal(readFileSync(receipts[0].outputPath, "utf8"), body);
+  }
+});
+
+test("failed-test inactivity never starts on silence, ordinary output, TODO, shell chains, or a non-test command", () => {
+  for (const cmd of [["node", "build.js"], "node --test a.js && build"]) assert.equal(failedTestWatchdog(cmd, "10"), undefined);
+  const guard = failedTestWatchdog(["node", "--test"], "10");
+  const poll = (size, output, time) => guard.inspect(size, () => output, time);
+  assert.equal(poll(0, "", 0), undefined);
+  assert.equal(poll(0, "", 1000), undefined);
+  assert.equal(poll(20, "console mentions failure", 1001), undefined);
+  assert.equal(poll(21, "not ok 1 - planned # TODO", 1002), undefined);
+  assert.equal(poll(21, "", 2000), undefined);
+  assert.equal(poll(52, "not ok 2 - unexpected", 2001), undefined);
+  assert.equal(poll(60, "more output", 2010), undefined);
+  assert.equal(poll(60, "", 2019), undefined);
+  assert.match(poll(60, "", 2020), /stopped before the command exited/);
+});
+
+test("a stalled failed test preserves the full receipt, stops its owned listener, and returns the sibling result", {timeout: 15000}, async t => {
+  const fixture = checkFixture(t);
+  const probe = join(fixture.scratchHome, "probe.test.cjs");
+  const ports = join(fixture.scratchHome, "ports");
+  const body = "full verifier receipt " + "r".repeat(6000);
+  writeFileSync(probe, [
+    'const {test}=require("node:test"); const fs=require("node:fs");',
+    'test("transport rejects invalid input",async()=>{',
+    'const server=require("node:net").createServer(); await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));',
+    'fs.appendFileSync('+JSON.stringify(ports)+',server.address().port+"\\n");',
+    'console.log('+JSON.stringify(body)+');throw Error("invalid result");});',
+  ].join("\n"));
+  const old = process.env.SOVEREIGN_FAILED_TEST_IDLE_MS;
+  process.env.SOVEREIGN_FAILED_TEST_IDLE_MS = "200";
+  t.after(() => { if (old === undefined) delete process.env.SOVEREIGN_FAILED_TEST_IDLE_MS; else process.env.SOVEREIGN_FAILED_TEST_IDLE_MS=old; });
+  const nested = process.env.NODE_TEST_CONTEXT;
+  delete process.env.NODE_TEST_CONTEXT;
+  t.after(() => { if (nested !== undefined) process.env.NODE_TEST_CONTEXT = nested; });
+  fixture.plans.alpha = [process.execPath,"--test",probe];
+  const healthy = join(fixture.scratchHome,"healthy.test.cjs");
+  writeFileSync(healthy, 'require("node:test")("quiet work stays healthy",async()=>{console.log("ordinary output: RangeError: Maximum call stack size exceeded");await new Promise(resolve=>setTimeout(resolve,750))})');
+  fixture.plans.beta = [process.execPath,"--test",healthy];
+  const events = [];
+  const result = await runParallelRepair({...fixture, report: event => events.push(event)});
+  assert.equal(result.status,"branch-failed");
+  const stalled = events.filter(event => event.phase === "check-output" && event.stalled);
+  assert.ok(stalled.length);
+  assert.ok(events.some(row => row.phase === "check-output" && row.reason.includes('"beta"') && row.passed && row.elapsedMs >= 700));
+  for (const receipt of stalled) {
+    const text = readFileSync(receipt.outputPath,"utf8");
+    assert.equal(receipt.outputBytes,Buffer.byteLength(text));
+    assert.ok(text.includes(body));
+    assert.match(receipt.diagnostic,/failed test.*no further output/);
+    assert.equal(receipt.passed,false);
+  }
+  for (const port of readFileSync(ports,"utf8").trim().split("\n").map(Number)) {
+    const server = createServer(); server.listen(port,"127.0.0.1");
+    await once(server,"listening"); await new Promise(resolve=>server.close(resolve));
+  }
+  assert.equal(readFileSync(join(fixture.directory,"alpha"),"utf8"),"original");
+});
+
+test("an unresponsive failed reporter gets a chance to flush before its process group is killed", {skip: process.platform === "win32", timeout: 15000}, async t => {
+  const fixture = checkFixture(t);
+  const runner = join(fixture.scratchHome, "node");
+  const ports = join(fixture.scratchHome, "port");
+  writeFileSync(runner, [
+    "#!/usr/bin/env node",
+    'const server = require("node:net").createServer();',
+    'process.on("SIGTERM", () => process.stdout.write("reporter received termination\\n"));',
+    'server.listen(0, "127.0.0.1", () => {',
+    '  require("node:fs").writeFileSync(' + JSON.stringify(ports) + ', String(server.address().port));',
+    '  console.log("✖ rejected configuration (2ms)");',
+    '});',
+  ].join("\n"), {mode: 0o700});
+  const idle = process.env.SOVEREIGN_FAILED_TEST_IDLE_MS;
+  process.env.SOVEREIGN_FAILED_TEST_IDLE_MS = "130";
+  t.after(() => { if (idle === undefined) delete process.env.SOVEREIGN_FAILED_TEST_IDLE_MS; else process.env.SOVEREIGN_FAILED_TEST_IDLE_MS = idle; });
+  fixture.plans.alpha = [runner, "--test"];
+  const events = [];
+  const propose = async args => {
+    if (args.task.name === "alpha" && args.recovery) throw Error("No second proposal");
+    return fixture.propose(args);
+  };
+  const result = await runParallelRepair({...fixture, propose, report: e => events.push(e)});
+  const stopped = events.find(e => e.phase === "check-output" && e.stalled);
+  assert.equal(result.status, "branch-failed");
+  assert.equal(stopped.passed, false);
+  assert.match(readFileSync(stopped.outputPath, "utf8"), /reporter received termination/);
+  const listener = createServer().listen(Number(readFileSync(ports, "utf8")), "127.0.0.1");
+  await once(listener, "listening");
+  await new Promise(resolve => listener.close(resolve));
+});
+
+test("a stalled check hands off its own receipt and the earlier completed failure on the earlier worker tree", {timeout: 15000}, async t => {
+  const fixture = checkFixture(t);
+  const contextFile = "contract.test.cjs";
+  const caller = 'test("service remains callable", () => require("./alpha")());';
+  writeFileSync(join(fixture.directory, contextFile), 'const {test} = require("node:test");\n' + caller + '\n');
+  execFileSync("git", ["add", contextFile], {cwd: fixture.directory});
+  execFileSync("git", ["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","Public contract"], {cwd: fixture.directory});
+  fixture.branches[0].context = [contextFile];
+  fixture.plans.alpha = [process.execPath, "--test", contextFile];
+  const nested = process.env.NODE_TEST_CONTEXT, idle = process.env.SOVEREIGN_FAILED_TEST_IDLE_MS;
+  delete process.env.NODE_TEST_CONTEXT;
+  process.env.SOVEREIGN_FAILED_TEST_IDLE_MS = "175";
+  t.after(() => {
+    if (nested !== undefined) process.env.NODE_TEST_CONTEXT = nested;
+    if (idle === undefined) delete process.env.SOVEREIGN_FAILED_TEST_IDLE_MS; else process.env.SOVEREIGN_FAILED_TEST_IDLE_MS = idle;
+  });
+  const originalCause = '  throw new TypeError("worker adapter returned a scalar");';
+  const recovery = [];
+  fixture.propose = async ({task, recovery: input}) => {
+    if (task.name === "beta") return {files:[{path:"beta",content:"fixed"}]};
+    recovery.push(input);
+    const script = input ? '  setInterval(() => {}, 1000);\n  throw Error("new candidate failed");' : originalCause;
+    return {files:[{path:"alpha",content:"module.exports = () => {\n" + script + "\n};\n"}]};
+  };
+  const result = await runParallelRepair(fixture);
+  assert.equal(result.status, "branch-failed");
+  const {latestCheck, previousCompletedCheck: prior} = result.branches.find(row => row.branch === "alpha");
+  assert.equal(latestCheck.stalled, true);
+  if (process.platform !== "win32") {
+    assert.ok(latestCheck.causes.some(line => line.includes("new candidate failed")), latestCheck.causes);
+    assert.ok(latestCheck.sites.some(site => site.role === "context" && site.text === caller));
+    assert.match(readFileSync(latestCheck.outputPath, "utf8"), /new candidate failed/);
+  }
+  assert.equal(prior.stalled, false);
+  assert.notEqual(prior.snapshot, latestCheck.snapshot);
+  assert.deepEqual(recovery[1].latestCheck, prior);
+  assert.ok(prior.causes.some(line => line.includes("worker adapter returned a scalar")));
+  assert.ok(prior.sites.some(site => site.role === "implementation" && site.text === originalCause));
+  assert.ok(prior.sites.some(site => site.role === "context" && site.text === caller));
+  for (const check of [prior, latestCheck]) assert.equal(readFileSync(check.outputPath).length, check.outputBytes);
+  assert.equal(result.branches.find(row => row.branch === "beta").previousCompletedCheck, undefined);
+  assert.equal(readFileSync(join(fixture.directory,"alpha"), "utf8"), "original");
+});
+
+test("a public caller and implementation retain the setup and assignment around cited lines", () => {
+  const root = join(tmpdir(), "converter-proof");
+  const files = {"codec.js": "const codec = open();\ncodec.emit = value => {\n  return deferred(() => {\n    const fn = codec.emit.bind(codec);\n    return fn(value);\n  });\n};",
+    "sample.js": "const item = make({destination: temporary});\nconst result = item.emit(5).end();\nassert.equal(result, 3);"};
+  const diagnostic = ["TypeError: end is not a function", "    at " + join(root, "codec.js") + ":3:12",
+    "    at " + join(root, "sample.js") + ":2:29"].join("\n");
+  const check = workerCheckEvidence(root, files, ["codec.js"], {diagnostic, verified: [
+    {name: "contract", passed: false, outputPath: "receipt", outputBytes: 90}]}, "candidate-A");
+  assert.equal(check.snapshot, "candidate-A");
+  const implementation = check.sites.find(site => site.role === "implementation");
+  const caller = check.sites.find(site => site.role === "context");
+  assert.deepEqual(implementation.nearby.map(row => row.line), [1, 2, 4, 5]);
+  assert.equal(implementation.nearby.find(row => row.line === 2).text, "codec.emit = value => {");
+  assert.equal(implementation.nearby.find(row => row.line === 4).text, "    const fn = codec.emit.bind(codec);");
+  assert.deepEqual(caller.nearby.map(row => row.text), [files["sample.js"].split("\n")[0], "assert.equal(result, 3);"]);
+});
+
+test("failure citations stay within declared files and the exact tested worktree", () => {
+  const root = join(tmpdir(),"contract-proof");
+  const caller = "consumer.run().next()";
+  const files = {"owned.js":"wrapper();","contract.js":caller};
+  const diagnostic = "TypeError: wrong return\n  at " + join(tmpdir(),"unrelated","owned.js") + ":1:1\n  at " + join(root,"contract.js") + ":1:10\n";
+  const verified = [{name:"unit",passed:false,outputPath:"receipt",outputBytes:100}];
+  const evidence = workerCheckEvidence(root, files, ["owned.js"], {verified, diagnostic}, "tested");
+  assert.deepEqual(evidence.sites,[{role:"context",file:"contract.js",line:1,text:caller}]);
+  assert.equal(workerCheckEvidence(root,files,["owned.js"],{verified:[],diagnostic},"tested"),undefined);
+});
+
+test("pre-verdict inactivity needs a complete terminal V8 overflow from this working directory", () => {
+  const root = join(tmpdir(), "runtime-guard");
+  const location = join(root, "service.mjs") + ":9";
+  const evidence = ["Exception in PromiseRejectCallback:", location, "  schedule(next);", "  ^", "", "RangeError: Maximum call stack size exceeded"].join("\n");
+  const inspect = text => {
+    const guard = failedTestWatchdog(["node","--test"], "10", root);
+    guard.inspect(Buffer.byteLength(text), () => text, 0);
+    return guard.inspect(Buffer.byteLength(text), () => text, 100);
+  };
+  assert.match(inspect(evidence), /before the test verdict/);
+  for (const text of [
+    "RangeError: Maximum call stack size exceeded",
+    evidence.replace("Exception in PromiseRejectCallback:", "Caught RangeError:"),
+    evidence.replace(location, join(tmpdir(),"unrelated","service.mjs") + ":9"),
+    evidence.replace("  ^", ""),
+    evidence.replace("RangeError: Maximum call stack size exceeded", "TypeError: different condition"),
+    evidence + "\nbackground cleanup is making progress",
+    evidence.split("\n").map(line => "# " + line).join("\n"),
+  ]) assert.equal(inspect(text), undefined);
+  const guard = failedTestWatchdog(["node","--test"], "10", root);
+  guard.inspect(evidence.length, () => evidence, 0);
+  guard.inspect(evidence.length + 2, () => evidence + "\n✔ operation succeeded (2ms)", 6);
+  assert.equal(guard.inspect(evidence.length + 2, () => "", 50), undefined);
+});
+
+test("the saved incomplete runtime receipt arms the guard without a failed-test reporter line", {skip: !process.env.SOVEREIGN_RUNTIME_RECEIPT}, () => {
+  const bytes = readFileSync(process.env.SOVEREIGN_RUNTIME_RECEIPT);
+  const guard = failedTestWatchdog(["node","--test"], "60000", process.env.SOVEREIGN_RUNTIME_WORKSPACE);
+  assert.equal(guard.inspect(bytes.length, () => bytes.toString(), 1), undefined);
+  assert.equal(guard.inspect(bytes.length, () => "", 60000), undefined);
+  assert.match(guard.inspect(bytes.length, () => "", 60001), /before the test verdict/);
+});
+
+test("a scoped exact repair avoids retransmitting a complete checked file and preserves its full evidence", async t => {
+  const fixture = checkFixture(t);
+  const large = "unchanged record\n".repeat(920) + "mode=retry\nvalue=1\n";
+  fixture.plans.alpha = [process.execPath, "-e", 'if(!require("fs").readFileSync("alpha","utf8").includes("value=2")) throw Error("wrong quantity")'];
+  const events = [], requests = [];
+  const url = await serveOllama(t, async (request,response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks)), payload = JSON.parse(body.messages[1].content);
+    const [path] = payload.allowedPaths;
+    requests.push({body,payload});
+    const files = path === "beta" ? [{path,content:"ready"}] : payload.recovery ?
+      [{path,edits:[{oldString:"mode=retry",newString:"mode=done"},{oldString:"value=1",newString:"value=2"}]}] : [{path,content:large}];
+    response.end(JSON.stringify({done:true, done_reason:"stop", message:{content:JSON.stringify({files})}}));
+  });
+  const result = await runParallelRepair({...fixture, propose:ollamaProposal, url, report:event => events.push(event)});
+  assert.equal(result.status,"passed");
+  const calls = requests.filter(({payload}) => payload.allowedPaths[0] === "alpha");
+  assert.equal(calls.length,2);
+  const [initial,retry] = calls;
+  assert.deepEqual(initial.body.format.properties.files.items.properties.path.enum,["alpha"]);
+  assert.deepEqual(retry.body.format.properties.files.items.anyOf.map(schema => schema.properties.path.enum),[["alpha"],["alpha"]]);
+  assert.equal(retry.payload.files.find(file=>file.path==="alpha").text,large);
+  assert.equal(retry.payload.recovery.latestCheck.snapshot,retry.payload.recovery.currentCandidate);
+  assert.ok(retry.payload.recovery.latestCheck.causes.some(cause=>cause.includes("wrong quantity")));
+  assert.match(readFileSync(retry.payload.recovery.latestCheck.outputPath,"utf8"),/wrong quantity/);
+  assert.match(retry.payload.previousFailure, /wrong quantity/);
+  assert.doesNotMatch(retry.payload.recovery.nextAction + retry.payload.recovery.attempts[0].diagnostic, /wrong quantity/);
+  assert.equal(readFileSync(join(fixture.directory,"alpha"),"utf8"),large.replace("mode=retry","mode=done").replace("value=1","value=2"));
+  const receipts = events.filter(e=>e.phase==="proposal-output" && e.branch==="alpha");
+  assert.ok(receipts[1].outputBytes < receipts[0].outputBytes / 10);
+  assert.equal(events.filter(e=>e.phase==="applied").length,1);
+});
+
+test("a later ambiguous worker edit rejects the whole proposal before integration", async t => {
+  const fixture = checkFixture(t);
+  fixture.plans.alpha = [process.execPath,"-e",'throw Error("still pending")'];
+  const result = await runParallelRepair({...fixture, propose: async ({task,recovery}) => {
+    const [path] = task.files;
+    if (path === "beta") return {files:[{path,content:"complete"}]};
+    return recovery ? {files:[{path,edits:[{oldString:"caps",newString:"set"},{oldString:"repeat",newString:"remove"}]}]}
+      : {files:[{path,content:"caps\nrepeat\nrepeat"}]};
+  }});
+  assert.equal(result.status,"branch-failed");
+  assert.match(result.branches.find(row=>row.branch==="alpha").diagnostic,/matches multiple locations/);
+  assert.equal(readFileSync(join(fixture.directory,"alpha"),"utf8"),"original");
+});
+
+test("a changed worker snapshot invalidates exact edits before they can replace newer content", async t => {
+  const fixture = checkFixture(t);
+  fixture.plans.alpha = [process.execPath,"-e",'throw Error("repair needed")'];
+  const result = await runParallelRepair({...fixture, propose:async ({task,recovery}) => {
+    const [path] = task.files;
+    if (path !== "alpha" || !recovery) return {files:[{path,content:"ready"}]};
+    const trees = execFileSync("git", ["worktree","list","--porcelain"], {cwd:fixture.directory,encoding:"utf8"});
+    const target = trees.split("\n").find(line => line.startsWith("worktree ") && line.endsWith("/branch-0"));
+    assert.ok(target);
+    writeFileSync(join(target.slice("worktree ".length),path),"intervening edit");
+    return {files:[{path,edits:[{oldString:"ready",newString:"changed"}]}]};
+  }});
+  assert.equal(result.status,"branch-failed");
+  assert.match(result.branches.find(row=>row.branch==="alpha").diagnostic,/candidate changed/);
+  assert.equal(readFileSync(join(fixture.directory,"alpha"),"utf8"),"original");
+});
+
+test("an exact-edit proposal spans multiple recorded fragments before its file path is emitted", async t => {
+  const options = {model:small,think:false, contextWindow:32768, task:{request:"Update count",files:["counter"]},
+    files:{counter:"count=0"}, recovery:{ currentCandidate:"tree",latestCheck:{snapshot:"tree"}}};
+  const pieces = ['{"files":[{"edits":[{"oldString":"cou','nt=0","newString":"count','=', '1"}],"path":"counter"}]}'];
+  let calls = 0;
+  const url = await serveOllama(t, async (req,res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    if (calls) assert.equal(body.format,undefined);
+    const previous = pieces.slice(0,calls).join("");
+    const content = previous.slice(-128) + pieces[calls++];
+    res.end(JSON.stringify({done:true,done_reason:calls===pieces.length?"stop":"length",message:{content}}));
+  });
+  const proposal = await ollamaProposal({...options,url});
+  assert.deepEqual(proposal,{files:[{path:"counter",edits:[{oldString:"count=0",newString:"count=1"}]}]});
+  assert.equal(calls,pieces.length);
 });

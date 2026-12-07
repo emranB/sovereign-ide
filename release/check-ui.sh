@@ -6,6 +6,7 @@ if [[ $# -ne 3 ]]; then
   exit 2
 fi
 
+root=$(cd "$(dirname "$0")/.." && pwd -P)
 workbench=$(realpath "$1")
 agent=$(realpath "$2")
 output=$(realpath -m "$3")
@@ -29,6 +30,7 @@ run_agent() (
   bun run typecheck
   bun test tests/unit/tool-input-stream.test.ts tests/unit/session-queue.test.ts tests/unit/ollama-availability.test.ts tests/unit/sovereign-routing.test.ts
   bun run bundle
+  install -m 0644 "$root/src/plugins/parallel.mjs" dist/sovereign-parallel.mjs
 )
 
 run_workbench &

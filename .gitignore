@@ -2,3 +2,8 @@
 .env.*
 node_modules/
 /tests/.runs-*/
+/tests/benchmarks/
+/build/
+__pycache__/
+private-wire/
+/.codex-attachments/

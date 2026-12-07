@@ -1,11 +1,11 @@
 {
   "$schema": "https://app.kilo.ai/config.json",
-  "model": "ollama/gemma4:26b-a4b-it-qat",
-  "small_model": "ollama/gemma4:12b-it-qat",
-  "memory_model": "ollama/gemma4:12b-it-qat",
+  "model": "ollama/gemma4:e4b-it-q4_K_M",
+  "small_model": "ollama/gemma4:e4b-it-q4_K_M",
+  "memory_model": "ollama/gemma4:e4b-it-q4_K_M",
   "agent": {
-    "code": { "options": { "reasoningEffort": "none" } },
-    "general": { "options": { "reasoningEffort": "none" } },
+    "code": { "options": { "adaptiveThinking": true } },
+    "general": { "options": { "adaptiveThinking": true } },
     "compaction": { "options": { "reasoningEffort": "none" } },
     "title": { "options": { "reasoningEffort": "none" } }
   },
@@ -17,31 +17,36 @@
       "models": {
         "qwen3.5:4b": {
           "name": "Qwen 3.5 4B (local)",
+          "reasoning": true,
           "tool_call": true,
-          "limit": { "context": 12288, "output": 2048 }
+          "limit": { "context": 32768, "output": 32768 }
+        },
+        "gemma4:e4b-it-q4_K_M": {
+          "name": "Gemma 4 E4B Q4_K_M (local)",
+          "reasoning": true,
+          "tool_call": true,
+          "limit": { "context": 32768, "output": 32768 }
         },
         "gemma4:12b-it-qat": {
           "name": "Gemma 4 12B QAT (local)",
+          "reasoning": true,
           "tool_call": true,
-          "limit": { "context": 12288, "output": 2048 }
+          "limit": { "context": 32768, "output": 32768 }
         },
         "gemma4:26b-a4b-it-qat": {
           "name": "Gemma 4 26B A4B QAT (local)",
+          "reasoning": true,
           "tool_call": true,
-          "limit": { "context": 12288, "output": 2048 }
+          "limit": { "context": 32768, "output": 32768 }
         },
         "gemma4:31b-it-qat": {
           "name": "Gemma 4 31B QAT (local)",
+          "reasoning": true,
           "tool_call": true,
-          "limit": { "context": 12288, "output": 2048 }
+          "limit": { "context": 32768, "output": 32768 }
         },
         "north-mini-code-1.0:q4_K_M": {
           "name": "Cohere North Mini Code 1.0 (local)",
-          "tool_call": true,
-          "limit": { "context": 8192, "output": 4096 }
-        },
-        "gpt-oss:20b": {
-          "name": "GPT-OSS 20B (local)",
           "tool_call": true,
           "limit": { "context": 8192, "output": 4096 }
         }
@@ -49,7 +54,7 @@
     }
   },
   "indexing": {
-    "enabled": false,
+    "enabled": true,
     "provider": "ollama",
     "model": "embeddinggemma-2:270m",
     "dimension": 512,
@@ -76,7 +81,7 @@
     "bash": "ask",
     "glob": "allow",
     "grep": "allow",
-    "external_directory": "deny",
+    "external_directory": "ask",
     "webfetch": "deny",
     "websearch": "deny"
   }

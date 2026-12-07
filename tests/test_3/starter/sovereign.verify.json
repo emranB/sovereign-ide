@@ -1,0 +1,6 @@
+{
+  "success": {
+    "test": "python -m unittest smoke"
+  },
+  "verifyUnchanged": true
+}

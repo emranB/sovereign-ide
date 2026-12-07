@@ -1,35 +1,31 @@
 # Sovereign IDE
 
-An offline-first desktop editor with a coding agent that runs with your models. Built-in telemetry, crash reporting, and trace exports are disabled.
+Sovereign is a desktop code editor for local models. Open a workspace, select an Ollama endpoint under **Backend connections**, and choose the Gemma, Qwen, or Custom model preset. Follow Agent opens files as the agent works. Review changes in the editor, run project checks, and keep or discard edits.
 
-- **Local model suites.** Use Gemma or Qwen, or choose approved models in Custom. Connect to Ollama on the same machine or on Ubuntu over SSH.
-- **Local coding workflow.** Follow the agent between files, inspect colored diffs, review changes by line, file, or workspace, and run project verification.
-- **Flexible workspace.** Dock, resize, or hide the agent, editor, and files. Restore them from the Layout menu.
+## How a turn runs
 
-![Sovereign Agent verifying a SQLite migration while Follow Agent keeps the edited file in view](docs/follow-agent.png)
+```mermaid
+flowchart LR
+    UI[Desktop chat and editor] -->|Prompt and workspace| Agent[Local coding runtime]
+    Agent -->|History and tools| Model[Ollama endpoint]
+    Model -->|Text and tool calls| Agent
+    Agent <-->|Permitted reads, edits and checks| Files[Workspace and checkpoints]
+    Agent -->|Tool results, diffs and status| UI
+```
 
-![Backend chooser showing the configured Ubuntu Ollama connection](docs/backend-connection.png)
+The runtime edits files on the machine hosting the workspace. Ollama can run on the same machine or a reachable server. Gemma starts with E4B and can escalate to 26B and 31B. Custom accepts a base model and up to two escalation models. Set Think Mode and automatic escalation in the model picker.
 
-## Run
+## Build and run
 
-Open Sovereign IDE. Select **Backend connections** and choose your Ollama backend. When the connection is ready, choose your model suite and an installed model.
+1. Clone with `git clone --recurse-submodules https://github.com/emranB/sovereign-ide.git`. Existing checkouts can run `git submodule update --init --recursive`.
+2. On Linux, install Git, Python 3, a C compiler, Docker with Compose, and the Node, pnpm and Bun versions pinned in the component checkouts. Install the workbench dependencies with `pnpm --dir src/frontend install --frozen-lockfile`, then run `bash build.sh`. This builds the Linux and Windows agent binaries and bundles the workbench and extension.
+3. For a container backend, run `docker compose up -d --build --wait`. For CPU inference, use `docker compose -f compose.yaml -f compose.cpu.yaml up -d --build --wait`. To deploy the compiled agent, run `bash release/deploy-ubuntu-agent.sh src/backend/packages/opencode/dist/@kilocode/cli-linux-x64/bin`.
+4. Open **Sovereign IDE.exe** from a packaged Windows build and connect to the Ollama endpoint. For the packaged SSH launcher, run `.\run.ps1 -Peer <ssh-alias> -Package <package-directory> -Folder <workspace>`.
 
-The [build and setup guide](release/README.md) describes the root build, launch, and Compose files. See [benchmarks](tests/benchmarks.md) for fresh-workspace runs of the three development tasks.
+## Source and verification
 
-## Agent workflow
+`src/frontend` contains the workbench. `src/backend` contains the runtime and desktop extension. `src/plugins` handles project verification and isolated workers. `release` contains packaging and deployment. `tests` holds the fixtures and regressions, and `tools/benchmarks` runs and grades them.
 
-Sovereign uses OpenHands-inspired isolated work and feedback-driven repair,
-plus Hermes Agent-inspired checkpoints and model handoff. The opt-in
-verifier runs project checks, feeds actionable failures back into the session,
-and preserves existing edits. A repeated failure can move work to an
-approved installed model. These behaviors run in Sovereign's agent and are
-covered by the isolated workflow regression suite.
-[OpenHands](https://docs.openhands.dev/openhands/usage/run-openhands/github-action) ·
-[Hermes checkpoints](https://hermes-agent.nousresearch.com/docs/user-guide/checkpoints-and-rollback) ·
-[Hermes fallback](https://hermes-agent.nousresearch.com/docs/user-guide/features/fallback-providers)
+Run `bash tools/benchmarks/check.sh` on Linux with Docker available. Run `bash tools/benchmarks/check-backend.sh` with the backend dependencies installed. Project checks can be declared in `sovereign.verify.json`, for example `{"success":{"build":"npm run build","test":"npm test"}}`. [Benchmark results](BENCHMARKS.md)
 
-## Source
-
-`src/frontend` pins the desktop workbench. `src/backend` pins the agent and its desktop extension. `src/plugins` contains the optional verified coding workflow. Development fixtures and release regression checks are under `tests`.
-
-Created by **Emran Billah**. Built on [Code – OSS](https://github.com/microsoft/vscode/blob/main/LICENSE.txt) and [Kilo Code](https://github.com/Kilo-Org/kilocode/blob/main/LICENSE) under the MIT notices in the pinned forks.
+Created by Emran Billah. The component forks retain the upstream license notices for Code - OSS and Kilo Code.

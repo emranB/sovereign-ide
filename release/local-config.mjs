@@ -3,6 +3,17 @@ import { readFileSync } from "node:fs";
 const source = JSON.parse(readFileSync(new URL("../kilo.jsonc", import.meta.url), "utf8"));
 const [modelClass = "gemma", customPath] = process.argv.slice(2);
 const endpoint = "http://127.0.0.1:11434";
+
+const configured = process.env.SOVEREIGN_OLLAMA_CONTEXT_LENGTH;
+if (configured !== undefined) {
+  const context = Number(configured);
+  if (!Number.isSafeInteger(context) || context <= 2048) {
+    throw new Error("SOVEREIGN_OLLAMA_CONTEXT_LENGTH must be an integer larger than the configured response budget (2048).");
+  }
+  for (const [name, model] of Object.entries(source.provider.ollama.models)) {
+    if (/^(gemma|qwen)/i.test(name) && model.limit?.output === 2048) model.limit.context = context;
+  }
+}
 const qwen = "ollama/qwen3.5:4b";
 const classes = {
   gemma: {},
@@ -45,7 +56,6 @@ const local = {
   indexing: {
     ...source.indexing,
     ...indexing,
-    enabled: false,
     ollama: { baseUrl: endpoint },
   },
   snapshot: source.snapshot,

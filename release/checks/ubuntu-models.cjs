@@ -6,6 +6,7 @@ const { _electron } = require(process.env.SOVEREIGN_PLAYWRIGHT_PATH || "playwrig
 
 if (!process.argv[2]) throw Error("Usage: node ubuntu-models.cjs <Windows candidate directory>");
 const candidate = path.resolve(process.argv[2]);
+const gemmaOnly = process.argv.includes("--gemma-only");
 const local = "http://127.0.0.1:11435";
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "sovereign-ubuntu-models-"));
 const workspace = path.join(root, "workspace");
@@ -16,9 +17,10 @@ async function run() {
   const response = await fetch(local + "/api/tags", { signal: AbortSignal.timeout(6000) });
   assert(response.ok, "Ubuntu model inventory must respond over the Windows tunnel.");
   const inventory = (await response.json()).models.map(model => model.name);
-  const gemma = "gemma4:26b-a4b-it-qat";
+  const gemma = "gemma4:e4b-it-q4_K_M";
   const qwen = "qwen3.5:4b";
-  assert(inventory.includes(gemma) && inventory.includes(qwen));
+  assert(inventory.includes(gemma), "The Ubuntu backend must have Gemma E4B installed.");
+  if (!gemmaOnly) assert(inventory.includes(qwen));
 
   const ext = path.join(candidate, "resources", "app", "extensions", "sovereign-kilo");
   const config = JSON.parse(fs.readFileSync(path.join(ext, "sovereign.local.jsonc"), "utf8").replace(/^\uFEFF/, ""));
@@ -35,6 +37,9 @@ async function run() {
     env: {
       ...process.env,
       KILO_CONFIG: configPath,
+      SOVEREIGN_BACKEND_LABEL: "Ubuntu Ollama",
+      SOVEREIGN_BACKEND_LAUNCHER: "",
+      SOVEREIGN_BACKEND_PEER: "",
       KILO_CONFIG_CONTENT: "{}",
       XDG_CONFIG_HOME: path.join(root, "kilo-config"),
       XDG_DATA_HOME: path.join(root, "kilo-data"),
@@ -58,15 +63,18 @@ async function run() {
   try {
     await chat.getByText("Backend not connected", { exact: true }).waitFor({timeout: 65000});
     await chat.getByRole("button", { name: "Backend connections" }).click();
-    await chat.getByRole("button", { name: /Local Ollama Connect/ }).click();
-    await chat.getByRole("button", { name: /Select model: Gemma 4 26B/ }).waitFor({ timeout: 65000 });
+    await chat.getByRole("button", { name: /Ubuntu Ollama Connect/ }).click();
+    await chat.getByRole("button", { name: /Select model: Gemma 4 E4B/ }).waitFor({ timeout: 65000 });
     await request("TUNNEL_GEMMA_OK", gemma);
-    await chat.getByRole("button", { name: /Select model: Gemma 4 26B/ }).click();
-    await chat.getByRole("button", { name: "Qwen", exact: true }).click();
-    await chat.getByRole("button", { name: /Select model: Qwen/ }).waitFor({ timeout: 45000 });
-    const search = chat.locator(".model-selector-search");
-    if (await search.isVisible()) await search.press("Escape");
-    await request("TUNNEL_QWEN_OK", qwen);
+    await page.screenshot({path: path.join(root, "gemma-connected.png")});
+    if (!gemmaOnly) {
+      await chat.getByRole("button", { name: /Select model: Gemma 4 E4B/ }).click();
+      await chat.getByRole("button", { name: "Qwen", exact: true }).click();
+      await chat.getByRole("button", { name: /Select model: Qwen/ }).waitFor({ timeout: 45000 });
+      const search = chat.locator(".model-selector-search");
+      if (await search.isVisible()) await search.press("Escape");
+      await request("TUNNEL_QWEN_OK", qwen);
+    }
     assert.deepEqual(fs.readdirSync(workspace), []);
   } catch (err) {
     await page.screenshot({ path: path.join(root, "failure.png") }).catch(() => {});

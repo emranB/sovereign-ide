@@ -1,1 +1,0 @@
-{"success":{"build":"node --check server.mjs","test":"node --test smoke.test.mjs"}}

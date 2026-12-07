@@ -26,6 +26,7 @@ if (!$TunnelOnly) {
 
     $config = Get-Content -LiteralPath (Join-Path $stage 'sovereign.local.jsonc') -Raw | ConvertFrom-Json
     $config.provider.ollama.options.baseURL = "$endpoint/v1"
+    $config.indexing.ollama.baseUrl = $endpoint
     $remoteConfig = Join-Path $stage 'sovereign.ubuntu.jsonc'
     [IO.File]::WriteAllText($remoteConfig, ($config | ConvertTo-Json -Depth 20))
     $prior = $env:KILO_CONFIG
@@ -39,7 +40,7 @@ if (!$TunnelOnly) {
         $env:SOVEREIGN_BACKEND_PEER = $Peer
         $env:KILO_CONFIG = $remoteConfig
         $env:KILO_CONFIG_CONTENT = @{
-            provider = @{ ollama = @{ options = @{ baseURL = "$endpoint/v1" }; models = @{ 'gemma4:12b-it-qat' = @{ limit = @{ context = 12288; output = 2048 } } } } }
+            provider = @{ ollama = @{ options = @{ baseURL = "$endpoint/v1" }; models = $config.provider.ollama.models } }
             agent = @{ compaction = @{ options = @{ reasoningEffort = 'none' } } }
             indexing = @{ ollama = @{ baseUrl = $endpoint } }
         } | ConvertTo-Json -Depth 10 -Compress

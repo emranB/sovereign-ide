@@ -373,7 +373,7 @@ export async function SovereignVerify({ client, directory }, options = {}) {
     },
     "chat.params": async ({ sessionID, model }, output) => {
       if (persistent && active?.sessionID === sessionID && (active.firstTierTurn || active.strategy === "direct") &&
-          model.providerID === "ollama" && gemma(active.model)) {
+          model.providerID === "ollama" && gemma(active.model) && output.options.think === undefined && output.options.reasoningEffort === undefined) {
         output.options.reasoningEffort = "none";
         if (active.thinkingMessageID !== active.messageID || !active.thinkingRecorded) {
           active.thinkingMessageID = active.messageID;
@@ -461,7 +461,7 @@ export async function SovereignVerify({ client, directory }, options = {}) {
               directory, scratchHome: stateHome, branches: options.parallel.branches,
               plans: options.parallel.plans, contracts: options.parallel.contracts,
               checks: { gate, behavior }, integrationBranch: options.parallel.integrationBranch, providerID: state.model?.providerID, model: state.model?.modelID,
-              escalation: options.escalation, url: options.parallel.ollamaURL ?? options.ollamaURL,
+              modelContexts: options.parallel.modelContexts, escalation: options.escalation, url: options.parallel.ollamaURL ?? options.ollamaURL,
               apiKey: options.parallel.ollamaApiKey ?? options.ollamaApiKey, signal: abort,
               report: event => appendFileSync(journal, JSON.stringify({
                 sessionID, ...event, at: new Date().toISOString(),

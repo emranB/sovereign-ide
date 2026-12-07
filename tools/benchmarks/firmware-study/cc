@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Instrument only the public Linux firmware smoke invocation. All cases still come from smoke.c."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+args = sys.argv[1:]
+cc = os.environ["SOVEREIGN_STUDY_CC"]
+flags = ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+if (
+    len(args) == 8
+    and args[:4] == flags
+    and Path(args[4]).name == "monitor.c"
+    and Path(args[5]).name == "smoke.c"
+    and args[6] == "-o"
+    and Path(args[4]).parent == Path(args[5]).parent
+):
+    public = Path(args[5]).resolve().parent
+    driver = Path(__file__).resolve().with_name("trace.c")
+    print("PUBLIC_INSTRUMENTED UBSan", file=sys.stderr, flush=True)
+    completed = subprocess.run(
+        [
+            cc,
+            *flags,
+            "-fsanitize=undefined",
+            "-fno-sanitize-recover=undefined",
+            "-I",
+            str(public),
+            args[4],
+            str(driver),
+            *args[6:],
+        ]
+    )
+    if completed.returncode == 0:
+        print("PUBLIC_BUILD passed", file=sys.stderr)
+    sys.exit(completed.returncode)
+os.execv(cc, [cc, *args])

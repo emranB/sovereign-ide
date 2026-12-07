@@ -16,9 +16,44 @@ jobs:
         with:
           node-version: '22'
       - name: Check release scripts and fixtures
-        run: bash tests/check.sh
-      - name: Run workflow regressions in an isolated container
+        run: bash tools/benchmarks/check.sh
+      - name: Run portable workflow regressions on Linux
+        run: node --test tests/regression/*.test.mjs
+      - name: Run container verifier regressions
         run: |
           docker run --rm --network none \
             --mount "type=bind,src=$PWD,dst=/source,readonly" \
-            --workdir /source node:22-bookworm node --test tests/regression/*.test.mjs
+            --workdir /source node:22-bookworm node --test tests/regression-container/*.test.mjs
+  windows-regressions:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run portable workflow regressions on Windows
+        run: node --test tests/regression/*.test.mjs
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check out the pinned backend
+        run: git submodule update --init src/backend
+      - name: Install the pinned toolchain and dependencies
+        working-directory: src/backend
+        run: |
+          node script/kilocode/bun.ts --install
+          export PATH="$(tail -n 1 "$GITHUB_PATH"):$PATH"
+          export npm_config_nodedir="$(dirname "$(dirname "$(realpath "$(command -v node)")")")"
+          bun install --frozen-lockfile
+      - name: Check backend types and coding workflows
+        run: bash tools/benchmarks/check-backend.sh

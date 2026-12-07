@@ -3,6 +3,7 @@ const path = require("node:path");
 const os = require("node:os");
 const assert = require("node:assert/strict");
 const { createServer } = require("node:http");
+const { execFileSync } = require("node:child_process");
 const { _electron } = require(process.env.SOVEREIGN_PLAYWRIGHT_PATH || "playwright");
 
 if (!process.argv[2]) throw Error("Usage: node model-panel.cjs <Windows candidate directory>");
@@ -12,14 +13,24 @@ const workspace = path.join(root, "workspace");
 const profile = path.join(root, "profile");
 fs.mkdirSync(workspace);
 fs.writeFileSync(path.join(workspace, "hello.txt"), "test workspace\n");
+execFileSync("git", ["init", "-q"], {cwd: workspace});
+execFileSync("git", ["add", "--", "hello.txt"], {cwd: workspace});
+execFileSync("git", ["-c", "user.name=Sovereign QA", "-c", "user.email=qa@example.invalid",
+  "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture"], {cwd: workspace});
 const config = JSON.parse(fs.readFileSync(path.join(candidate, "resources", "app", "extensions", "sovereign-kilo", "sovereign.local.jsonc"), "utf8").replace(/^\uFEFF/, ""));
-const tag = "gemma4:fixture-99b";
-const local = "gemma4:26b-a4b-it-qat";
+const tag = "gemma4:26b-a4b-it-qat";
+const local = "gemma4:e4b-it-q4_K_M";
 const qwen = "qwen3.5:4b";
-let installed = false; let added = false; const newTag = "fresh-local:1"; const cancelTag = "gemma4:cancelled-1b"; let cancelled = false;
+const standard = "gemma4:26b-a4b-it-qat";
+const heavy = "gemma4:31b-it-qat";
+const verifier = "node verify-recovery.cjs";
+let recoveryMode = false;
+let alternateCalls = 0;
+let installed = false; let added = false; const newTag = "fresh-local:1"; const cancelTag = "gemma4:31b-it-qat"; let cancelled = false;
 let pulls = 0;
 let reachable = true;
 let remoteCalls = 0;
+let releasePreview;
 const routes = () => {
   const log = path.join(root, "kilo-data", "kilo", "log", "opencode.log");
   return fs.existsSync(log)
@@ -28,10 +39,14 @@ const routes = () => {
     : [];
 };
 const server = createServer(async (req, res) => {
+  if (req.url.startsWith("/second/")) {
+    alternateCalls += Number(req.url.endsWith("/api/chat"));
+    req.url = req.url.replace("/second/", "/ollama/");
+  }
   if (req.url === "/ollama/api/tags") {
     if (!reachable) return res.writeHead(503).end();
     res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify({ models: [local, qwen, ...(installed ? [tag] : []), ...(added ? [newTag] : [])].map(name => ({ name })) }));
+    res.end(JSON.stringify({ models: [local, qwen, "gemma4:12b-it-qat", ...(recoveryMode ? [standard, heavy] : installed ? [tag] : []), ...(added ? [newTag] : [])].map(name => ({ name })) }));
     return;
   }
   if (req.url === "/ollama/api/pull") {
@@ -51,7 +66,7 @@ const server = createServer(async (req, res) => {
     }, 1800);
     return;
   }
-  if (req.url === "/ollama/v1/chat/completions") {
+  if (req.url === "/ollama/api/chat") {
     let raw = "";
     for await (const part of req) raw += part;
     const body = JSON.parse(raw);
@@ -64,19 +79,36 @@ const server = createServer(async (req, res) => {
     const handoff = !child && !complete && task && messages.some(message =>
       message.role === "user" && JSON.stringify(message.content).includes("HANDOFF_PARENT"),
     );
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    const chunk = (delta, reason) => "data: " + JSON.stringify({
-      id: "local-fixture", object: "chat.completion.chunk", created: 1, model,
-      choices: [{ index: 0, delta, finish_reason: reason }],
-    }) + "\n\n";
-    const next = handoff
+    assert.equal(body.truncate, false);
+    assert.equal(body.shift, false);
+    const recoveryPrompt = recoveryMode && (body.tools ?? []).some(tool => tool.function?.name === "write") &&
+      messages.some(message => message.role === "user" && JSON.stringify(message.content).includes("VERIFIED_RECOVERY_PARENT"));
+    if (recoveryPrompt && process.env.SOVEREIGN_QA_INLINE_REVIEW === "1") {
+      assert(body.options?.num_predict > 2048, "The Ollama request retained the 2048-token ceiling");
+    }
+    const resultPath = path.join(workspace, "recovery.txt");
+    const expected = model === heavy ? "pass" : model;
+    const needsEdit = recoveryPrompt && (!fs.existsSync(resultPath) || fs.readFileSync(resultPath, "utf8") !== expected);
+    const next = needsEdit ? {
+      tool_calls: [{ index: 0, id: "write_" + model.replace(/[^a-z0-9]/gi, "_"), type: "function", function: {
+        name: "write", arguments: { filePath: resultPath, content: expected },
+      }}],
+    } : recoveryPrompt ? { content: "Candidate ready." } : handoff
       ? { tool_calls: [{ index: 0, id: "call_handoff", type: "function", function: {
-          name: "task", arguments: JSON.stringify({
+          name: "task", arguments: {
             description: "Confirm handoff model", prompt: "HANDOFF_CHILD", subagent_type: "general", escalate: true,
-          }),
+          },
         } }] }
       : { content: child ? "HANDOFF_CHILD_DONE" : complete ? "HANDOFF_PARENT_DONE" : "LOCAL_FIXTURE_DONE" };
-    res.end(chunk({ role: "assistant" }, null) + chunk(next, null) + chunk({}, handoff ? "tool_calls" : "stop") + "data: [DONE]\n\n");
+    const message = { role: "assistant", content: "", ...next };
+    const done = { model, done: true, done_reason: "stop", prompt_eval_count: 32, eval_count: 4 };
+    if (body.stream) {
+      res.writeHead(200, { "content-type": "application/x-ndjson" });
+      res.end(JSON.stringify({ model, message }) + "\n" + JSON.stringify({ ...done, message: {} }) + "\n");
+    } else {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ...done, message }));
+    }
     return;
   }
   if (req.url === "/ollama/v1/models") {
@@ -86,12 +118,38 @@ const server = createServer(async (req, res) => {
   }
   if (req.url === "/fixture/v1/chat/completions") {
     remoteCalls++;
+    let raw = "";
+    for await (const part of req) raw += part;
+    const body = JSON.parse(raw);
     const id = "fixture";
     res.writeHead(200, { "content-type": "text/event-stream" });
     const chunk = (delta, finish_reason) => "data: " + JSON.stringify({
       id, object: "chat.completion.chunk", created: 1, model: "fixture-chat",
       choices: [{ index: 0, delta, finish_reason }],
     }) + "\n\n";
+    const reasoning = body.messages.some(message => message.role === "user" &&
+      JSON.stringify(message.content).includes("FOLLOW_REASONING_PROBE"));
+    if (reasoning) {
+      res.write(chunk({role: "assistant", reasoning_content: "Inspecting the workspace"}, null));
+      await new Promise(resolve => { releasePreview = resolve; });
+      res.end(chunk({reasoning_content: " before applying an edit."}, null) +
+        chunk({content: "Reasoning fixture complete."}, null) + chunk({}, "stop") + "data: [DONE]\n\n");
+      return;
+    }
+    const preview = body.tools?.some(tool => tool.function?.name === "edit") &&
+      body.messages.some(message => message.role === "user" && JSON.stringify(message.content).includes("FOLLOW_PREVIEW_PROBE"));
+    const answered = body.messages.some(message => message.role === "tool" && message.tool_call_id === "follow_preview_edit");
+    if (preview && !answered) {
+      const filePath = path.join(workspace, "hello.txt");
+      const args = JSON.stringify({filePath, oldString: "test workspace", newString: "preview-complete"});
+      const split = args.indexOf("preview-") + "preview-".length;
+      res.write(chunk({role: "assistant", tool_calls: [{index: 0, id: "follow_preview_edit", type: "function",
+        function: {name: "edit", arguments: args.slice(0, split)}}]}, null));
+      await new Promise(resolve => { releasePreview = resolve; });
+      res.end(chunk({tool_calls: [{index: 0, function: {arguments: args.slice(split)}}]}, null) +
+        chunk({}, "tool_calls") + "data: [DONE]\n\n");
+      return;
+    }
     res.end(chunk({ role: "assistant", content: "Remote provider fixture responded." }, null) + chunk({}, "stop") + "data: [DONE]\n\n");
     return;
   }
@@ -104,16 +162,19 @@ const server = createServer(async (req, res) => {
   config.provider.ollama.options.baseURL = endpoint + "/ollama/v1";
   config.provider.ollama.models = {
     [local]: config.provider.ollama.models[local],
+    ["gemma4:12b-it-qat"]: config.provider.ollama.models["gemma4:12b-it-qat"],
     [qwen]: config.provider.ollama.models[qwen],
     [tag]: { name: "Fixture Local Model", tool_call: true }, [cancelTag]: { name: "Fixture Cancel Model" },
   };
   config.provider["fixture-remote"] = {
     npm: "@ai-sdk/openai-compatible", name: "Fixture Remote Provider",
     options: { baseURL: endpoint + "/fixture/v1", apiKey: "test-only" },
-    models: { "fixture-chat": { name: "Fixture Remote Chat" } },
+    models: { "fixture-chat": { name: "Fixture Remote Chat", tool_call: true } },
   };
   config.indexing.enabled = false;
   config.permission.task = "allow";
+  config.permission.edit = "allow";
+  config.permission.bash = { [verifier]: "allow" };
   const configPath = path.join(root, "kilo.json");
   fs.writeFileSync(configPath, JSON.stringify(config));
   const app = await _electron.launch({
@@ -124,7 +185,11 @@ const server = createServer(async (req, res) => {
   });
   const page = await app.firstWindow();
   try {
-    const chat = page.frameLocator('iframe.webview[src*="kilocode.kilo-code"]').frameLocator("iframe#active-frame");
+    const sidebar = page.locator('iframe.webview[src*="kilocode.kilo-code"]').first();
+    await sidebar.waitFor({timeout: 65000});
+    const sidebarName = await sidebar.getAttribute("name");
+    assert(sidebarName);
+    const chat = page.frameLocator(`iframe[name="${sidebarName}"]`).frameLocator("iframe#active-frame");
     await chat.getByRole("heading", { name: "Sovereign Agent", exact: true }).waitFor({ timeout: 65000 });
     await chat.getByText("Backend not connected", { exact: true }).waitFor({timeout: 65000});
     assert.equal(await chat.getByRole("button", {name: /^Select model/}).count(), 0);
@@ -134,11 +199,12 @@ const server = createServer(async (req, res) => {
       height: Math.floor(document.querySelector(".part.panel")?.getBoundingClientRect().top || innerHeight * 0.65),
     }));
     if (preview.height > 100) await page.screenshot({path: path.join(root, "backend-connections.png"), clip: preview});
-    await chat.getByRole("button", { name: /Ubuntu Ollama Connect/ }).click();
-    const trigger = chat.getByRole("button", { name: /Select model: Gemma 4 26B/ });
+    await chat.getByRole("button", { name: /Connect to configured endpoint/ }).click();
+    const trigger = chat.getByRole("button", { name: /Select model: Gemma 4 E4B/ });
     await trigger.click({ timeout: 45000 });
     assert.equal(await chat.getByRole("treeitem", { name: /Qwen/ }).count(), 0);
     assert.equal(await chat.getByRole("treeitem", { name: /Fixture Remote Chat/ }).count(), 0);
+    assert.equal(await chat.getByRole("treeitem", {name: /Gemma 4 12B/}).count(), 0);
     const pull = chat.getByRole("button", { name: /Download Fixture Local Model/ });
     await pull.waitFor({ timeout: 18000 });
     const missing = chat.getByRole("treeitem", { name: /Fixture Local Model/ });
@@ -148,8 +214,7 @@ const server = createServer(async (req, res) => {
     const cancel = chat.getByRole("button", { name: /Cancel download for Fixture Local Model/ });
     await cancel.getByText("50%").waitFor({ timeout: 10000 });
     await cancel.waitFor({ state: "hidden", timeout: 18000 });
-    await missing.and(chat.locator('[aria-disabled="false"]')).waitFor({ timeout: 18000 });
-    assert.equal(await missing.getAttribute("aria-disabled"), "false");
+    assert.equal(await missing.getAttribute("aria-disabled"), "true");
     assert.equal(pulls, 1);
     const cancelPull = chat.getByRole("button", { name: /Download Fixture Cancel Model/ });
     await cancelPull.click();
@@ -161,6 +226,15 @@ const server = createServer(async (req, res) => {
     console.log("Download progress and installed selection verified");
     await chat.getByRole("button", { name: "Manage providers", exact: true }).waitFor();
     await page.screenshot({ path: path.join(root, "installed.png") });
+    const think = chat.getByRole("checkbox", {name: "Think Mode"});
+    assert.equal(await think.isChecked(), false);
+    await think.check();
+    await think.and(chat.locator("fieldset:enabled input:checked")).waitFor({timeout: 5000});
+    await chat.getByRole("combobox").press("Escape");
+    await trigger.click();
+    await think.and(chat.locator(":checked")).waitFor({timeout: 5000});
+    await think.uncheck();
+    await think.and(chat.locator("fieldset:enabled input:not(:checked)")).waitFor({timeout: 5000});
     const auto = chat.getByRole("checkbox", { name: "Auto escalation" });
     assert.equal(await auto.isChecked(), true);
     const send = async (value, rest) => {
@@ -185,34 +259,74 @@ const server = createServer(async (req, res) => {
     await trigger.click();
     await auto.check();
     assert.equal(await chat.getByText("Kilo Gateway", { exact: true }).count(), 0);
+
+    recoveryMode = true;
+    const verification = path.join(workspace, "sovereign.verify.json");
+    fs.writeFileSync(verification, JSON.stringify({success:{test:verifier}}));
+    fs.writeFileSync(path.join(workspace, "verify-recovery.cjs"),
+      'if (require("node:fs").readFileSync("recovery.txt","utf8") !== "pass") { console.error("Result must equal pass"); process.exit(1); }');
+    await chat.getByRole("combobox").press("Escape");
+    const composer = chat.locator("textarea").last();
+    await composer.fill("VERIFIED_RECOVERY_PARENT: Set recovery.txt to pass.");
+    await composer.press("Enter");
+    const log = path.join(root, "kilo-data", "kilo", "log", "opencode.log");
+    const deadline = Date.now() + 65000;
+    let receipt = "";
+    while (Date.now() < deadline) {
+      receipt = fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "";
+      if (receipt.includes('message="sovereign verified"') && fs.existsSync(path.join(workspace, "recovery.txt"))) break;
+      await page.waitForTimeout(250);
+    }
+    assert.match(receipt, /message="sovereign workflow started" session.id=\S+ model=gemma4:e4b-it-q4_K_M/);
+    assert.match(receipt, /message="sovereign repair" session.id=\S+ action=handoff model=gemma4:26b-a4b-it-qat/);
+    assert.match(receipt, /message="sovereign repair" session.id=\S+ action=handoff model=gemma4:31b-it-qat/);
+    assert.match(receipt, /message="sovereign verified" session.id=\S+ model=gemma4:31b-it-qat/);
+    assert.equal(fs.readFileSync(path.join(workspace, "recovery.txt"), "utf8"), "pass");
+    await chat.getByText(/Model handoff.*e4b.*26b/i).waitFor({timeout: 10000});
+    await chat.getByText(/Model handoff.*26b.*31b/i).waitFor({timeout: 10000});
+    console.log("Normal Windows coding prompt verified through E4B, 26B, and 31B recovery");
+    fs.unlinkSync(verification);
+    recoveryMode = false;
+    await trigger.click();
     await chat.getByRole("button", { name: "Add Ollama model" }).click();
     const tagInput = page.locator(".quick-input-widget").filter({visible:true}).locator("input").first();
     await tagInput.fill(newTag); await page.waitForTimeout(450);
     await tagInput.press("Enter"); await page.waitForTimeout(4500);
     if (!(await chat.locator(".model-selector-body").isVisible())) await trigger.click();
     await chat.getByRole("button", { name: "Qwen", exact: true }).click();
-    await chat.getByRole("treeitem", { name: /Qwen 3.5/ }).waitFor();
+    const qwenPreset = chat.getByRole("treeitem", { name: /Qwen 3.5/ });
+    await qwenPreset.waitFor();
+    assert.equal(await qwenPreset.getAttribute("aria-disabled"), "true");
     assert.equal(await chat.getByRole("treeitem", { name: /Gemma/ }).count(), 0);
     await chat.getByRole("button", { name: "Custom", exact: true }).click();
-    await chat.getByText(/Choose models/).click();
-    await chat.getByRole("checkbox", { name: /fresh-local:1/ }).check();
-    await chat.getByRole("checkbox", { name: /Gemma 4 26B/ }).check();
-    await chat.getByRole("checkbox", { name: /Fixture Remote Chat/ }).check();
-    await chat.getByRole("combobox", { name: "Strongest model" }).selectOption("fixture-remote/fixture-chat");
+    const base = chat.getByRole("combobox", {name: "Base model"});
+    await base.selectOption("ollama/" + local);
+    const add = chat.getByRole("button", {name: "Add escalation"});
+    await add.click();
+    const first = chat.getByRole("combobox", {name: "Escalation 1"});
+    // Playwright's isDisabled follows the enclosing label to the enabled select.
+    const duplicate = first.locator('option[value="ollama/' + local + '"]');
+    assert(await duplicate.evaluate(option => option.matches(":disabled")));
+    assert.equal(await base.inputValue(), "ollama/" + local);
+    await first.selectOption("ollama/" + newTag);
+    await add.click();
+    const second = chat.getByRole("combobox", {name: "Escalation 2"});
+    assert.equal(await add.count(), 0);
+    await chat.getByRole("button", {name: "Remove escalation 2"}).click();
+    await add.click();
+    await second.selectOption("fixture-remote/fixture-chat");
     await chat.getByRole("button", { name: "Apply models" }).click();
     if (!(await chat.locator(".model-selector-body").isVisible())) {
       await chat.getByRole("button", { name: /^Select model/ }).click();
     }
-    const options = chat.getByText(/Choose models/);
-    if (await options.evaluate(node => node.parentElement.open)) await options.click();
     const searchNew = chat.locator(".model-selector-search");
     await searchNew.fill(newTag);
     await chat.getByRole("treeitem", { name: /fresh-local:1/ }).and(chat.locator('[aria-disabled="false"]')).waitFor({ timeout: 22000 });
     assert(added);
     console.log("Adding a previously unconfigured Ollama tag installs and lists it");
-    await searchNew.fill("Gemma 4 26B");
-    await chat.getByRole("treeitem", { name: /Gemma 4 26B/ }).click();
-    if (!(await trigger.isVisible())) await chat.getByRole("button", { name: /Select: Gemma 4 26B/ }).click();
+    await searchNew.fill("Gemma 4 E4B");
+    await chat.getByRole("treeitem", { name: /Gemma 4 E4B/ }).click();
+    if (!(await trigger.isVisible())) await chat.getByRole("button", { name: /Select: Gemma 4 E4B/ }).click();
     if (await chat.locator(".model-selector-body").isVisible()) await searchNew.press("Escape");
     await send("HANDOFF_PARENT custom suite", "HANDOFF_PARENT_DONE");
     assert.equal(routes().at(-1), "fixture-remote/fixture-chat");
@@ -229,25 +343,95 @@ const server = createServer(async (req, res) => {
     await chat.getByText("Remote provider fixture responded.", { exact: true }).waitFor({ timeout: 40000 });
     assert(remoteCalls > 0);
     console.log("Remote OpenAI-compatible model responded in Windows chat");
+    await chat.getByRole("button", {name: "Follow Agent", exact: true}).click();
+    assert.equal(await chat.getByRole("button", {name: "Pin File", exact: true}).getAttribute("aria-pressed"), "true");
+    await prompt.fill("FOLLOW_PREVIEW_PROBE Edit hello.txt with the native edit tool.");
+    await prompt.press("Enter");
+    const proposed = page.getByRole("tab", {name: /Proposed hello\.txt/});
+    await proposed.waitFor({timeout: 30000});
+    await page.locator(".view-line").filter({hasText: "preview-"}).first().waitFor({timeout: 10000});
+    assert.equal(fs.readFileSync(path.join(workspace, "hello.txt"), "utf8"), "test workspace\n");
+    await page.screenshot({path: path.join(root, "follow-streaming.png")});
+    releasePreview();
+    await proposed.waitFor({state: "hidden", timeout: 30000});
+    await page.getByRole("tab", {name: /^hello\.txt/}).waitFor({timeout: 20000});
+    assert.equal(fs.readFileSync(path.join(workspace, "hello.txt"), "utf8"), "preview-complete\n");
+    console.log("Follow Agent streamed a read-only preview and opened the accepted file");
+    if (process.env.SOVEREIGN_QA_INLINE_REVIEW === "1") {
+      const removed = page.locator(".monaco-editor .sovereign-review-deletion").filter({hasText: "test workspace"});
+      const added = page.locator(".monaco-editor .sovereign-review-addition");
+      const keep = page.locator(".monaco-editor .sovereign-inline-review-actions button").filter({hasText: /^Keep All$/});
+      await removed.waitFor({timeout: 20000});
+      await added.waitFor({timeout: 10000});
+      await page.screenshot({path: path.join(root, "follow-inline-editor.png")});
+      await keep.click();
+      await removed.waitFor({state: "hidden", timeout: 10000});
+      await added.waitFor({state: "hidden", timeout: 10000});
+      assert.equal(fs.readFileSync(path.join(workspace, "hello.txt"), "utf8"), "preview-complete\n");
+      console.log("The source editor showed inline changes and Keep All cleared them");
+    } else {
+      let review;
+      const reviewDeadline = Date.now() + 20000;
+      while (!review && Date.now() < reviewDeadline) {
+        for (const frame of page.frames()) {
+          if (await frame.getByRole("region", {name: "Review agent changes"}).isVisible().catch(() => false)) {
+            review = frame;
+            break;
+          }
+        }
+        if (!review) await page.waitForTimeout(100);
+      }
+      assert(review, "Follow Agent did not open the edit review.");
+      await page.screenshot({path: path.join(root, "follow-edit-review.png")});
+      await review.locator('[data-kind="deletion"]').getByText("test workspace", {exact: true}).waitFor();
+      await review.locator('[data-kind="addition"]').getByText("preview-complete", {exact: true}).waitFor();
+      await review.getByRole("button", {name: "Keep All", exact: true}).click();
+      await review.getByText("Review complete", {exact: true}).waitFor();
+      console.log("Follow Agent opened the turn diff and Keep All cleared the pending review");
+    }
+    await prompt.fill("FOLLOW_REASONING_PROBE Show the fixture response.");
+    await prompt.press("Enter");
+    await chat.getByText("Inspecting the workspace", {exact: true}).waitFor({timeout: 10000});
+    releasePreview();
+    await chat.getByText("Reasoning fixture complete.", {exact: true}).waitFor({timeout: 10000});
+    console.log("Follow Agent displayed provider-supplied reasoning before the reply ended");
     const backend = chat.getByRole("button", { name: "Backend connections" });
     await backend.click();
-    await chat.getByRole("button", { name: /Ubuntu Ollama Disconnect/ }).click();
+    await chat.getByRole("button", { name: /127\.0\.0\.1.*Disconnect/ }).click();
     await chat.getByText("Backend not connected", { exact: true }).waitFor();
     assert.equal(await chat.getByRole("button", {name: /^Select model/}).count(), 0);
     reachable = false;
-    const retry = chat.getByRole("button", { name: /Ubuntu Ollama Connect/ });
+    const retry = chat.getByRole("button", { name: /127\.0\.0\.1.*Connect$/ });
     if (!(await retry.isVisible())) await backend.click();
     await retry.click();
-    await chat.getByText("Ollama could not be reached. Check the server and retry.").waitFor();
+    await chat.getByText("Ollama could not be reached. Check the address and retry.").waitFor();
     assert.equal(await chat.getByRole("button", {name: /^Select model/}).count(), 0);
     reachable = true;
     await retry.click();
     await selected.waitFor();
     console.log("Disconnect, failed connection and retry verified without exposing a stale model list");
+    await backend.click();
+    const panel = chat.getByRole("region", {name: "Backend connections"});
+    const secondEndpoint = endpoint + "/second";
+    await panel.getByRole("textbox", {name: "Add endpoint"}).fill(secondEndpoint);
+    await panel.getByRole("button", {name: "Connect", exact: true}).click();
+    await backend.getByText(secondEndpoint, {exact: true}).waitFor({timeout: 25000});
+    await chat.getByRole("button", {name: /^Select model/}).click();
+    await chat.getByRole("button", {name: "Gemma", exact: true}).click();
+    await trigger.waitFor();
+    await chat.getByRole("combobox").press("Escape");
+    await send("Reply using the newly connected local backend.", "LOCAL_FIXTURE_DONE");
+    assert(alternateCalls > 0, "Model request did not go to the newly selected endpoint.");
+    await backend.click();
+    await panel.getByRole("button", {name: /\/second Disconnect$/}).click();
+    await panel.getByRole("button", {name: /\/second Connect$/}).waitFor();
+    await panel.getByRole("button", {name: /\/ollama Connect$/}).waitFor();
+    console.log("Added an endpoint, used it for inference, and retained both addresses");
   } catch (error) {
     await page.screenshot({ path: path.join(root, "failure.png") }).catch(() => {});
     throw error;
   } finally {
+    releasePreview?.();
     console.log("Evidence:", root);
     await app.close();
     server.closeAllConnections();

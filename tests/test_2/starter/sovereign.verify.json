@@ -1,0 +1,6 @@
+{
+  "success": {
+    "test": "node smoke.cjs"
+  },
+  "verifyUnchanged": true
+}
