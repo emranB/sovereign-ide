@@ -48,6 +48,6 @@ function step(component, name, args = [], extra = {}) {
 
 const suffix = docker ? ".docker" : "";
 step("backend", "build" + suffix, backendArgs);
-step("frontend", "build");
+step("frontend", "build", [], { SOVEREIGN_NATIVE_CLI_BUILT: docker ? "0" : "1" });
 step("backend", "run" + suffix, backendArgs, { SOVEREIGN_BACKGROUND: "1" });
 step("frontend", "run");

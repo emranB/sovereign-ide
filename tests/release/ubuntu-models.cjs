@@ -63,7 +63,7 @@ async function run() {
   try {
     await chat.getByText("Backend not connected", { exact: true }).waitFor({timeout: 65000});
     await chat.getByRole("button", { name: "Backend connections" }).click();
-    await chat.getByRole("button", { name: /Ubuntu Ollama Connect/ }).click();
+    await chat.getByRole("button", { name: "Connect to configured endpoint" }).click();
     await chat.getByRole("button", { name: /Select model: Gemma 4 E4B/ }).waitFor({ timeout: 65000 });
     await request("TUNNEL_GEMMA_OK", gemma);
     await page.screenshot({path: path.join(root, "gemma-connected.png")});

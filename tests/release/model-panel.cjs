@@ -83,7 +83,7 @@ const server = createServer(async (req, res) => {
     assert.equal(body.shift, false);
     const recoveryPrompt = recoveryMode && (body.tools ?? []).some(tool => tool.function?.name === "write") &&
       messages.some(message => message.role === "user" && JSON.stringify(message.content).includes("VERIFIED_RECOVERY_PARENT"));
-    if (recoveryPrompt && process.env.SOVEREIGN_QA_INLINE_REVIEW === "1") {
+    if (recoveryPrompt && process.env.SOVEREIGN_QA_INLINE_REVIEW !== "0") {
       assert(body.options?.num_predict > 2048, "The Ollama request retained the 2048-token ceiling");
     }
     const resultPath = path.join(workspace, "recovery.txt");
@@ -357,7 +357,7 @@ const server = createServer(async (req, res) => {
     await page.getByRole("tab", {name: /^hello\.txt/}).waitFor({timeout: 20000});
     assert.equal(fs.readFileSync(path.join(workspace, "hello.txt"), "utf8"), "preview-complete\n");
     console.log("Follow Agent streamed a read-only preview and opened the accepted file");
-    if (process.env.SOVEREIGN_QA_INLINE_REVIEW === "1") {
+    if (process.env.SOVEREIGN_QA_INLINE_REVIEW !== "0") {
       const removed = page.locator(".monaco-editor .sovereign-review-deletion").filter({hasText: "test workspace"});
       const added = page.locator(".monaco-editor .sovereign-review-addition");
       const keep = page.locator(".monaco-editor .sovereign-inline-review-actions button").filter({hasText: /^Keep All$/});
