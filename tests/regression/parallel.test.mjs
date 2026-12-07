@@ -759,7 +759,7 @@ test("cancelling an isolated check releases its descendant and retains output", 
   server.listen(JSON.parse(readFileSync(ready, "utf8")), "127.0.0.1");
   await once(server,"listening");
   await new Promise(resolve => server.close(resolve));
-  const stopped = events.find(event => event.phase === "check-output" && event.diagnostic.includes("cancelled"));
+  const stopped = events.find(event => event.phase === "check-output" && event.reason.includes('"alpha"') && event.diagnostic.includes("cancelled"));
   assert.ok(stopped);
   assert.equal(readFileSync(stopped.outputPath,"utf8"),"child listening\n");
   assert.equal(readFileSync(join(fixture.directory,"alpha"),"utf8"),"original");
