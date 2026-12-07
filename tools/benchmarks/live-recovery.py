@@ -85,6 +85,8 @@ def provider(
                 if msg["role"] == "user" and isinstance(text, str) and "Session recovery record." in text:
                     contract, _ = json.JSONDecoder().raw_decode(text.split("Session recovery record.", 1)[1].split("\n",1)[1])
                     record("parent", contract, text.split("Session recovery record.",1)[0])
+                    if early and any("result must equal pass" in a["details"] and not a["passed"] for a in contract["attempts"]):
+                        trace.append(("early-feedback", tag))
             if self.path == "/api/chat" and isolated and "allowedPaths" in body["messages"][-1]["content"] and not body.get("tools"):
                 request = json.loads(body["messages"][-1]["content"])
                 if "recovery" in request:
@@ -259,8 +261,6 @@ def provider(
                     and "PASS (exit code 0)" in json.dumps(messages)
                 ):
                     trace.append(("early-pass-after-reads", tag))
-                if early and "Latest verification failure" in str(last):
-                    trace.append(("early-feedback", tag))
                 delta = {"content": "Candidate ready."}
             if self.path == "/api/chat":
                 assert body["truncate"] is False and body["shift"] is False
@@ -708,13 +708,20 @@ def exercise(
                     log = (directory / "backend.log").read_text()
                     if no_edit is True:
                         assert ("completed-without-edit", tags[0]) in trace, trace
-                        assert (
-                            "result must equal pass" in log
-                            or checks.count("Project verification incomplete") >= 2
+                        retries = (directory / "retry-requests.jsonl").read_text().splitlines()
+                        assert any(
+                            row["model"] == tags[0] and any(
+                                not attempt["passed"] and "result must equal pass" in attempt["details"]
+                                for attempt in row["evidence"]["attempts"]
+                            ) for row in map(json.loads, retries)
                         )
                     if overflow:
                         assert "sovereign context recovery" in log
-                    if not enabled:
+                    if no_edit == "repeat":
+                        assert "reason=repeated-failure" in log
+                        retries = (directory / "retry-requests.jsonl").read_text().splitlines()
+                        assert any((row.get("notice") or "").startswith("Repeated attempt detected\n") for row in map(json.loads, retries))
+                    elif not enabled:
                         assert "sovereign recovery stalled" in log
                     print(
                         f"{'Escalation on' if enabled else 'Escalation off'}: {ordered}, {checks}"
