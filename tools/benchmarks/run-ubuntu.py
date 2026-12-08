@@ -231,7 +231,28 @@ def fixture_decision(pending, kind, messages, workspace, editable, checks):
         meta = pending.get("metadata") or {}
         command = data.get("command")
         confinement = meta.get("confinement")
-        if "sqliteSchema" in data:
+        if "candidateCheck" in data:
+            info = meta.get("alternatives")
+            token = data.get("candidateCheck")
+            if not (isinstance(token, str) and re.fullmatch(r"[a-fA-F0-9-]{36}", token) and meta.get("candidateCheck") == token
+                    and confinement == "private source copies and registered public checks" and isinstance(info, dict)
+                    and set(info) == {"file", "baseHash", "count"} and info["file"] in editable and type(info["count"]) is int
+                    and 1 <= info["count"] <= 3 and meta.get("disableAlways") is True):
+                return False
+            target = workspace / info["file"]
+            if target.is_symlink() or not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest() != info["baseHash"]:
+                return False
+            previous = [p["state"] for m in messages if m["info"]["role"] == "assistant" for p in m["parts"]
+                        if p.get("type") == "tool" and p.get("tool") == "bash" and p["state"]["status"] == "completed"]
+            if not any(st["input"].get("command") == command and
+                       ((meta.get("originalOnly") is True and not meta.get("sqliteSchema") and not meta.get("instrumentation")
+                         and not st["input"].get("candidateCheck") and not st["input"].get("sqliteSchema")
+                         and re.fullmatch(r"python3? -m unittest [A-Za-z_][A-Za-z0-9_.]*", command or "")) or
+                        (meta.get("sqliteSchema") and st["input"].get("sqliteSchema") == meta["sqliteSchema"]) or
+                        (meta.get("instrumentation") == "undefined-behavior" and st["input"].get("instrumentation") == "undefined-behavior"))
+                       for st in previous):
+                return False
+        elif "sqliteSchema" in data:
             plan = data["sqliteSchema"]
             if not (confinement == "read-only source and disposable SQLite snapshots" and meta.get("sqliteSchema") == plan
                     and re.fullmatch(r"python3? -m unittest [A-Za-z_][A-Za-z0-9_.]*", command or "")

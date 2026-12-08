@@ -1,5 +1,6 @@
 """Exercise unattended approvals through the fixture runner with a blocked turn."""
 import json
+import hashlib
 from pathlib import Path
 import runpy
 from tempfile import TemporaryDirectory
@@ -61,6 +62,24 @@ class FixtureDecisions(unittest.TestCase):
         del plan["unsupportedCli"]
         plan["constraints"][0]["column"] = "amount; DROP TABLE items"
         self.assertFalse(self.decide("permission", self.check))
+
+    def test_private_candidates_require_bound_source_and_prior_registered_check(self):
+        command, = self.checks
+        token = "e4a93886-d240-4139-9d0c-c61e91aa20a1"
+        self.part["tool"] = "bash"
+        self.part["state"]["input"] = {"command": command, "candidateCheck": token}
+        self.check["metadata"].update(confinement="private source copies and registered public checks",candidateCheck=token,
+                                      originalOnly=True,disableAlways=True,alternatives={"file":self.target.name,
+                                      "baseHash":hashlib.sha256(b"").hexdigest(),"count":2})
+        self.assertFalse(self.decide("permission",self.check))
+        prior={"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":command}}}
+        self.history[0]["parts"].append(prior)
+        self.assertTrue(self.decide("permission",self.check))
+        self.target.write_text("changed")
+        self.assertFalse(self.decide("permission",self.check))
+        self.target.write_text("")
+        self.check["metadata"]["alternatives"]["file"] = "../implementation.py"
+        self.assertFalse(self.decide("permission",self.check))
 
     def test_write_is_bound_to_native_call_and_exact_fixture_file(self):
         self.assertTrue(self.decide("question", self.question))
