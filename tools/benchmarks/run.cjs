@@ -343,9 +343,16 @@ async function attempt(family, test, env) {
     const bad = changed.filter(line => !allowed[test].includes(line.slice(3)));
     const modelResults = metrics(bridge.traffic);
     output.models = modelResults;
-    const log = fs.readFileSync(backendLog, "utf8");
-
-    const started = log.match(/message="sovereign workflow started" session.id=(\S+) model=(\S+)/);
+    let log, started;
+    const flushDeadline = performance.now() + 5000;
+    for (;;) {
+      log = fs.readFileSync(backendLog, "utf8");
+      started = log.match(/message="sovereign workflow started" session.id=(\S+) model=(\S+)/);
+      const logged = started && ["verified", "terminal"].some(event =>
+        log.includes('message="sovereign ' + event + '" session.id=' + started[1] + " "));
+      if (logged || output.terminalError || performance.now() >= flushDeadline) break;
+      await page.waitForTimeout(100);
+    }
     output.parallel = parallelReceipts(database, started?.[1]);
     const streams = [...log.matchAll(/message=stream providerID=ollama modelID=(\S+) session.id=(\S+) small=\S+ agent=(\S+) mode=(\S+)/g)];
     const primary = streams.filter((entry) => entry[2] === started?.[1] && entry[3] === "code");

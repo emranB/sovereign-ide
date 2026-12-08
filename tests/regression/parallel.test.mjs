@@ -7,7 +7,100 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { failedTestWatchdog, workerCheckEvidence, gemmaTiers, ollamaProposal, runParallelRepair } from "../../src/plugins/parallel.mjs";
+import { failedTestWatchdog, workerCheckEvidence, gemmaTiers, ollamaProposal, runParallelRepair, validateProposal, checkedRepairLine, checkedRepairTarget, RejectedAnchor } from "../../src/plugins/parallel.mjs";
+
+test("a parser line proposal is bound to the checked source, location and scope", () => {
+  const files={"module.js":"// keep\r\n  if (okay)) return 1;\r\n// also keep\n"};
+  const paths=["module.js"];
+  const check={snapshot:"s",contract:{failure:"SyntaxError: Unexpected token ')'",parser:{source:"  if (okay)) return 1;",caret:"           ^"},sites:[{file:"module.js",line:2}]}};
+  const recovery={currentCandidate:"s",latestCheck:check};
+  const target=checkedRepairLine(recovery,files,paths);
+  const response={files:[{path:"module.js",line:2,replacementLine:"  if (okay) return 1;"}]};
+  assert.equal(validateProposal(response,paths,files,true,undefined,target)[0].content,"// keep\r\n  if (okay) return 1;\r\n// also keep\n");
+  assert.equal(checkedRepairLine({...recovery,currentCandidate:"new"},files,paths),undefined);
+  assert.equal(checkedRepairLine(recovery,files,["other.js"]),undefined);
+  assert.throws(()=>validateProposal(response,paths,{"module.js":"// changed\nother\n"},true,undefined,target),/changed/);
+  assert.throws(()=>validateProposal({files:[{...response.files[0],line:3}]},paths,files,true,undefined,target),/checked source location/);
+});
+
+test("an ambiguous runtime edit is narrowed only to its checked occurrence in an editable file", () => {
+  const files = {"module.js":"  source();\nother();\n  source();"};
+  const paths = ["module.js"];
+  const rejectedEdit = {path:"module.js",oldString:"source();",reason:"matches multiple locations"};
+  const contract = {failure:"source is not defined",sites:[{file:"module.js",line:3,text:"source();"}]};
+  const recovery = {currentCandidate:"s",latestCheck:{snapshot:"s",contract},rejectedEdit};
+  const line = checkedRepairLine(recovery, files, paths);
+  assert.equal(line.kind,"ambiguous edit");
+  assert.equal(validateProposal({files:[{path:"module.js",line:3,replacementLine:"  input();"}]},paths,files,true,rejectedEdit,line)[0].content,
+    "  source();\nother();\n  input();");
+  assert.equal(checkedRepairLine({...recovery,rejectedEdit:{...rejectedEdit,oldString:"other();"}}, files, paths),undefined);
+  assert.equal(checkedRepairLine(recovery,files,[]),undefined);
+});
+
+test("an EOF repair preserves the prefix and binds a bounded suffix in the checked snapshot", () => {
+  const src = Array.from({length:23}, (_, i) => "// line " + i).join("\r\n") + "\r\nif (ok) {";
+  const files = {"unit.js": src}, paths = ["unit.js"];
+  const recovery = {currentCandidate:"same",latestCheck:{snapshot:"same",contract:{endOfInput:{file:"unit.js",line:25},failure:"SyntaxError: Unexpected end of input"}}};
+  const tail = checkedRepairTarget(recovery, files, paths);
+  assert.equal(tail.kind, "end of input");
+  assert(tail.startLine > 1);
+  const file = {path:"unit.js",startLine:tail.startLine,endLine:tail.endLine,replacementText:tail.original+"\n}"};
+  assert.equal(validateProposal({files:[file]},paths,files,true,undefined,tail)[0].content, src+"\r\n}");
+  assert.throws(()=>validateProposal({files:[{...file,startLine:1}]},paths,files,true,undefined,tail),/exactly/);
+  assert.throws(()=>validateProposal({files:[file]},paths,{"unit.js":src+" changed"},true,undefined,tail),/changed/);
+  assert.equal(checkedRepairTarget({...recovery,currentCandidate:"later"},files,paths),undefined);
+  assert.equal(checkedRepairTarget(recovery,files,[]),undefined);
+});
+
+test("a read-only anchor can be corrected by selecting a bounded region of the editable candidate", () => {
+  const path = "app.js";
+  const files = {[path]:"one\r\ntwo\r\nthree\r\n", "check.js":"expected"};
+  const recovery = {currentCandidate:"same", latestCheck:{snapshot:"same",contract:{failure:"wrong value", sites:[]}},
+    rejectedEdit:{path,reason:"was missing",references:[{path:"check.js",line:1}]}};
+  const target = checkedRepairTarget(recovery,files,[path]);
+  assert.equal(target.kind,"source selection");
+  const file = {path,startLine:2,lineCount:1,replacementText:"new\nline"};
+  const apply = (row, source=files) => validateProposal({files:[row]},[path],source,true,recovery.rejectedEdit,target)[0].content;
+  assert.equal(apply(file),"one\r\nnew\r\nline\r\nthree\r\n");
+  assert.equal(apply({...file,replacementText:""}),"one\r\nthree\r\n");
+  for (const invalid of [{startLine:0},{lineCount:27},{lineCount:0},{endLine:3},{content:"overwrite"},{path:"check.js"}])
+    assert.throws(()=>apply({...file,...invalid}));
+  assert.throws(()=>apply(file,{...files,[path]:"new source"}));
+});
+
+test("a public assertion focuses the first repair on editable sources and observed call literals", () => {
+  const files={"unit.js":"function open(type) {\n  if (type === 'memo') return 4;\n}",
+    "view.js":"show(result);", "check.js":"const got = open('memo');\nassert.equal(got, 7);"};
+  const paths=["unit.js","view.js"];
+  const recovery={focusPublicCheck:true,currentCandidate:"checked",latestCheck:{snapshot:"checked",
+    contract:{failure:"Expected values to be strictly equal: 4 !== 7",sites:[{file:"check.js",line:1,text:"const got = open('memo');"}]}}};
+  const target=checkedRepairTarget(recovery,files,paths);
+  assert.equal(target.kind,"public source selection");
+  assert.deepEqual(target.sources.map(s=>s.path),paths);
+  assert.deepEqual(target.matches,[{path:"unit.js",line:2,literals:["memo"]}]);
+  const edit={path:"unit.js",regions:[{startLine:2,lineCount:1,replacementText:"  if (type === 'memo') return 7;"}]};
+  assert.equal(validateProposal({files:[edit]},paths,files,true,undefined,target)[0].content,files["unit.js"].replace("4","7"));
+  assert.throws(()=>validateProposal({files:[{...edit,path:"check.js"}]},paths,files,true,undefined,target));
+  assert.throws(()=>validateProposal({files:[{...edit,regions:[...edit.regions,...edit.regions]}]},paths,files,true,undefined,target));
+  assert.throws(()=>validateProposal({files:[edit]},paths,{...files,"unit.js":"changed"},true,undefined,target));
+  assert.equal(checkedRepairTarget({...recovery,currentCandidate:"newer"},files,paths),undefined);
+});
+
+test("missing worker anchors require a different proposal on just the rejected file", () => {
+  const files = {"x.js":"current","y.js":"other","public-check.js":"a\nabsent"};
+  const paths = ["x.js", "y.js"];
+  const change = (path, oldString) => ({files:[{path,edits:[{oldString,newString:"corrected"}]}]});
+  let rejected;
+  assert.throws(() => validateProposal(change("x.js","absent"), paths, files, true), e => {
+    if (!(e instanceof RejectedAnchor)) return false;
+    rejected = e.rejectedEdit;
+    return rejected.path === "x.js" && rejected.oldString === "absent" && rejected.sha256.length === 64 &&
+      rejected.references[0].path === "public-check.js" && rejected.references[0].line === 2;
+  });
+  assert.throws(() => validateProposal(change("x.js","absent"), paths, files, true, rejected), /complete corrected content/);
+  assert.equal(validateProposal({files:[{path:"x.js",content:"repaired"}]}, paths, files, true, rejected)[0].content, "repaired");
+  assert.equal(validateProposal(change("y.js","other"), paths, files, true, rejected)[0].content, "corrected");
+});
 
 const challenges = [
   {
@@ -809,7 +902,11 @@ test("effective worker windows preserve the original inputs and partial output t
     assert.deepEqual(value, proposal);
     assert.deepEqual(requests.map(body => [body.model, body.think, body.options.num_ctx, body.options.num_predict]),
       [[model, true, 32768, 4096], [model, true, 32768, 4096]]);
-    assert.deepEqual(JSON.parse(requests[0].messages[1].content), original);
+    const expectedFiles = original.files.map(file => ({
+      ...file,
+      role: original.allowedPaths.includes(file.path) ? "editable source" : "read-only reference",
+    }));
+    assert.deepEqual(JSON.parse(requests[0].messages[1].content), {...original, files: expectedFiles});
     assert.deepEqual(requests[1].messages.slice(0, 2), requests[0].messages);
     assert.deepEqual(requests[1].messages[2], {role: "assistant", ...drafts});
     assert.deepEqual(receipts.map(row => [row.finish, row.transportComplete, row.streamComplete, row.jsonComplete]),

@@ -35,6 +35,17 @@ def git(workspace, *args):
     return subprocess.check_output(["git", "-C", str(workspace), *args], text=True).rstrip("\n")
 
 
+def wait_for_terminal_log(path, session, timeout=5.0):
+    """Read the exact session marker while the process can still flush its log."""
+    deadline = time.monotonic() + timeout
+    markers = [f'message="sovereign {event}" session.id={session} ' for event in ("verified", "terminal")]
+    while True:
+        text = path.read_text(errors="replace")
+        if any(marker in text for marker in markers) or time.monotonic() >= deadline:
+            return text
+        time.sleep(0.1)
+
+
 def fixture_path(case):
     if case not in CASES:
         raise ValueError(f"Unknown pinned fixture {case}")
@@ -401,6 +412,7 @@ def run_case(source, bun, ollama, run, case, arm=None, production=False, single_
         prompt_seconds = round(time.monotonic() - start, 2)
         messages = request(f"/session/{session}/message")
         index = finish_index(request, directory) if production else None
+        wait_for_terminal_log(directory / "backend.log", session)
     (directory / "messages.json").write_text(json.dumps(messages, indent=2))
     log = (directory / "backend.log").read_text()
     for line in log.splitlines():

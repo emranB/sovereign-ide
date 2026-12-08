@@ -30,6 +30,9 @@ ast.parse(shim.read_text(), str(shim))
 PY
 python3 tests/release/test_windows_package.py
 python3 tests/release/test_launch.py
+python3 tests/release/test-package-publication.py
+python3 tests/release/test-worker-merge.py
+python3 tests/regression/test-benchmark-index.py
 docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
   --mount "type=bind,src=$PWD,dst=/source,readonly" --workdir /source \
   node:22-bookworm-slim bash tests/release/test-ubuntu-deploy.sh

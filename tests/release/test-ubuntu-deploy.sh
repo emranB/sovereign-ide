@@ -7,7 +7,14 @@ if [[ ! -f /.dockerenv || -e "$HOME/.local/share/sovereign-backend" ]]; then
 fi
 
 tools=$(mktemp -d)
-mkdir -p "$tools/cli"
+mkdir -p "$tools/cli" "$tools/project/src/backend/scripts/Linux/ubuntu22.04" "$tools/project/src/plugins"
+cp src/backend/scripts/Linux/ubuntu22.04/deploy-agent.sh "$tools/project/src/backend/scripts/Linux/ubuntu22.04/"
+cp src/plugins/parallel.mjs "$tools/project/src/plugins/"
+cat >"$tools/project/src/backend/scripts/Linux/ubuntu22.04/install-workspace-worker.sh" <<'WORKER'
+[[ -x "$2/bwrap" && -f "$2/workspace.py" ]]
+WORKER
+touch "$tools/cli"/{workspace.py,package_registry.py,package_publish.py,loopback_listener.py,worker_merge.py,http-check.cjs,bwrap}
+chmod +x "$tools/cli/bwrap"
 cat >"$tools/cli/kilo" <<'CLI'
 #!/usr/bin/env bash
 printf '%s\n' 0.0.0-deploy-test
@@ -24,6 +31,7 @@ case "$1 $2" in
   "container inspect") [[ ${MOCK_MODE:-missing} != missing ]] ;;
   inspect*)
     case "$3" in
+      *sovereign.workspace-policy*) printf '%s\n' 1 ;;
       *sovereign.release*) printf '%s\n' 0.0.0-deploy-test ;;
       *sovereign.repair-mode*) printf '%s\n' "${MOCK_MODE:-default}" ;;
       *.Image*) printf '%s\n' sha256:test-image ;;
@@ -41,12 +49,20 @@ DOCKER
 chmod +x "$tools/cli/kilo" "$tools/docker" "$tools/openssl"
 export PATH="$tools:$PATH"
 export SOVEREIGN_DEPLOY_TEST_DIR="$tools"
-deploy=src/backend/scripts/Linux/ubuntu22.04/deploy-agent.sh
+deploy="$tools/project/src/backend/scripts/Linux/ubuntu22.04/deploy-agent.sh"
 args="$tools/args"
 operations="$tools/operations"
 
+# An incomplete build must fail before it creates a versioned release.
+if bash "$deploy" "$tools/cli" >"$tools/incomplete.log" 2>&1; then exit 1; fi
+grep -Fq 'Missing release file: browser-check.cjs' "$tools/incomplete.log"
+[[ ! -e "$HOME/.local/share/sovereign-backend/releases/0.0.0-deploy-test" ]]
+touch "$tools/cli/browser-check.cjs"
+
 bash "$deploy" "$tools/cli" >/dev/null
 grep -Fxq 'sovereign.repair-mode=default' "$args"
+grep -Fxq 'SOVEREIGN_AGENT_MODE=docker' "$args"
+grep -Fxq 'SOVEREIGN_WORKSPACE_SOCKET=/run/sovereign-workspace/worker.sock' "$args"
 if grep -Fq SOVEREIGN_REPAIR_ "$args"; then exit 1; fi
 bash "$deploy" --repair-mode focused "$tools/cli" >/dev/null
 grep -Fxq 'sovereign.repair-mode=focused' "$args"

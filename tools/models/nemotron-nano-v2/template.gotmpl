@@ -1,0 +1,20 @@
+<SPECIAL_10>System
+{{ .System }}{{ if .Tools }}
+
+You can use the following tools to assist the user if required:
+<AVAILABLE_TOOLS>[{{ range $index, $tool := .Tools }}{{ if $index }}, {{ end }}{{ json .Function }}{{ end }}]</AVAILABLE_TOOLS>
+
+If you decide to call any tool(s), use the following format:
+<TOOLCALL>[{"name":"tool_name","arguments":{"argument_name":"value"}}]</TOOLCALL>
+
+The user will execute tool-calls and return responses in <TOOL_RESPONSE> tags. After receiving results, call additional tools if needed or respond to the user.{{ end }}
+{{ range .Messages }}{{ if eq .Role "user" }}<SPECIAL_11>User
+{{ .Content }}
+{{ else if eq .Role "assistant" }}<SPECIAL_11>Assistant
+{{ if and $.Think .Thinking }}<think>{{ .Thinking }}</think>{{ end }}{{ .Content }}{{ if .ToolCalls }}<TOOLCALL>[{{ range $index, $call := .ToolCalls }}{{ if $index }},{{ end }}{"name":{{ json .Function.Name }},"arguments":{{ .Function.Arguments }}}{{ end }}]</TOOLCALL>{{ end }}
+<SPECIAL_12>
+{{ else if eq .Role "tool" }}<SPECIAL_11>User
+<TOOL_RESPONSE>[{{ .Content }}]</TOOL_RESPONSE>
+{{ end }}{{ end }}<SPECIAL_11>Assistant
+{{ if or .Think (not .IsThinkSet) }}<think>
+{{ else }}<think></think>{{ end }}

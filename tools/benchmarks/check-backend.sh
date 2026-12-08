@@ -12,6 +12,11 @@ backend=$(realpath "${1:-$root/src/backend}")
     test/kilocode/sovereign-focused-prompt.test.ts \
     test/kilocode/immutable-inputs.test.ts \
     test/kilocode/sovereign-recovery.test.ts \
+    test/kilocode/sovereign-operation-selection.test.ts \
+    test/kilocode/sovereign-public-record.test.ts \
+    test/kilocode/sovereign-observed-lines.test.ts \
+    test/kilocode/sovereign-worker-scope.test.ts \
+    test/kilocode/mode-continuity.test.ts \
     test/kilocode/plan-mode-ruleset-stacking.test.ts \
     test/tool/truncation.test.ts \
     test/kilocode/edit-recovery.test.ts \

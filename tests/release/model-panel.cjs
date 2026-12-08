@@ -268,15 +268,24 @@ const server = createServer(async (req, res) => {
     await chat.getByRole("combobox").press("Escape");
     const composer = chat.locator("textarea").last();
     await composer.fill("VERIFIED_RECOVERY_PARENT: Set recovery.txt to pass.");
-    await composer.press("Enter");
     const log = path.join(root, "kilo-data", "kilo", "log", "opencode.log");
+    const beforeRecovery = fs.existsSync(log) ? fs.statSync(log) : undefined;
+    await composer.press("Enter");
     const deadline = Date.now() + 65000;
     let receipt = "";
+    let recoverySession;
     while (Date.now() < deadline) {
-      receipt = fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "";
-      if (receipt.includes('message="sovereign verified"') && fs.existsSync(path.join(workspace, "recovery.txt"))) break;
+      if (fs.existsSync(log)) {
+        const current = fs.statSync(log);
+        const offset = beforeRecovery && current.ino === beforeRecovery.ino && current.size >= beforeRecovery.size ? beforeRecovery.size : 0;
+        receipt = fs.readFileSync(log).subarray(offset).toString("utf8");
+        recoverySession = receipt.match(/message="sovereign workflow started" session.id=(\S+) model=gemma4:e4b-it-q4_K_M/)?.[1];
+      }
+      if (recoverySession && receipt.includes('message="sovereign verified" session.id=' + recoverySession + " model=gemma4:31b-it-qat") &&
+          fs.existsSync(path.join(workspace, "recovery.txt"))) break;
       await page.waitForTimeout(250);
     }
+    assert(recoverySession && receipt.includes('message="sovereign verified" session.id=' + recoverySession + " model=gemma4:31b-it-qat"));
     assert.match(receipt, /message="sovereign workflow started" session.id=\S+ model=gemma4:e4b-it-q4_K_M/);
     assert.match(receipt, /message="sovereign repair" session.id=\S+ action=handoff model=gemma4:26b-a4b-it-qat/);
     assert.match(receipt, /message="sovereign repair" session.id=\S+ action=handoff model=gemma4:31b-it-qat/);

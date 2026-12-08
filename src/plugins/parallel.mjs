@@ -153,6 +153,21 @@ export function failedTestWatchdog(command, value = process.env.SOVEREIGN_FAILED
   };
 }
 
+// Both the host runner and the confined verifier stream both output channels
+// to a private regular file. Inspect with positioned reads to preserve its offset.
+export function observeFailedTest(command, directory, fd, stop) {
+  const observer = failedTestWatchdog(command, undefined, directory);
+  if (!observer) return;
+  const timer = setInterval(() => {
+    const size = fstatSync(fd).size;
+    const reason = observer.inspect(size, () => checkExcerpt(fd, size), performance.now());
+    if (!reason) return;
+    clearInterval(timer);
+    stop(reason, observer.failedVerdict);
+  }, observer.pollMs);
+  return () => clearInterval(timer);
+}
+
 // Copy cited lines and their immediate context from this candidate's declared inputs. Worktrees are
 // disposable, so later readers must never resolve these line numbers against HEAD.
 export function workerCheckEvidence(directory, files, editable, result, snapshot) {
@@ -191,7 +206,6 @@ export function workerCheckEvidence(directory, files, editable, result, snapshot
 }
 
 async function check(directory, command, signal, label, outputDirectory, report) {
-  const watchdog = failedTestWatchdog(command, undefined, directory);
   signal?.throwIfAborted();
   const started = performance.now();
   const outputPath = join(outputDirectory, "tool_" + randomUUID());
@@ -221,22 +235,19 @@ async function check(directory, command, signal, label, outputDirectory, report)
         });
       } else signalGroup("SIGKILL");
     };
-    if (watchdog) timer = setInterval(() => {
-      const size = fstatSync(fd).size;
-      stalled = watchdog.inspect(size, () => checkExcerpt(fd, size), performance.now());
-      if (!stalled) return;
-      clearInterval(timer);
-      if (!windows && watchdog.failedVerdict) {
+    timer = observeFailedTest(command, directory, fd, (reason, failedVerdict) => {
+      stalled = reason;
+      if (!windows && failedVerdict) {
         // Node's spec reporter flushes the assertion and stack on termination.
         // Give it the same short grace period as the native background supervisor.
         signalGroup("SIGTERM");
         forceTimer = setTimeout(stop, 3_000);
       } else stop();
-    }, watchdog.pollMs);
+    });
     signal?.addEventListener("abort", stop, {once:true});
     if (signal?.aborted) stop();
     const {code, termination} = await closed;
-    clearInterval(timer);
+    timer?.();
     clearTimeout(forceTimer);
     if (!windows && !signal?.aborted) stop(); // Release descendants left by a check that exited early.
     if (stopped) await stopped;
@@ -250,7 +261,7 @@ async function check(directory, command, signal, label, outputDirectory, report)
     signal?.throwIfAborted();
     return result;
   } finally {
-    clearInterval(timer);
+    timer?.();
     clearTimeout(forceTimer);
     if (stop) signal?.removeEventListener("abort", stop);
     closeSync(fd);
@@ -295,7 +306,7 @@ async function readOllamaProposal(body, onTiming, receiptHome, onReceipt, decode
   let parsed = false;
   let finish;
   let invalid;
-  const outputPath = receiptHome && join(receiptHome, "tool_" + randomUUID());
+  const outputPath = typeof receiptHome === "function" ? receiptHome() : receiptHome && join(receiptHome, "tool_" + randomUUID());
   const fd = outputPath ? openSync(outputPath, "wx", 0o600) : undefined;
 
   const accept = line => {
@@ -402,15 +413,188 @@ function extendableProposal(text) {
   return false;
 }
 
-export async function ollamaProposal({ url, apiKey, model, think, thinkModeEnabled, thinkingPolicy, contextWindow = 12288, receiptHome, task, files, diagnostic, recovery, signal, onCutoff, onTiming, onReceipt }) {
+export function checkedRepairLine(recovery, files, paths) {
+  const check = recovery?.latestCheck;
+  const contract = check?.contract;
+  const site = contract?.sites?.[0];
+  if (!check?.snapshot || check.snapshot !== recovery.currentCandidate || !site ||
+      !paths.includes(site.file) || !Number.isSafeInteger(site.line) || site.line < 1 || typeof files[site.file] !== "string") return;
+  const lines = files[site.file].split("\n");
+  const original = lines[site.line - 1]?.replace(/\r$/, "");
+  if (original === undefined || original.length > 480) return;
+  const rejected = recovery.rejectedEdit;
+  const parser = !!contract.parser && original === contract.parser.source;
+  const ambiguous = !contract.endOfInput && rejected?.reason === "matches multiple locations" && rejected.path === site.file &&
+    !rejected.excerpt && typeof rejected.oldString === "string" && !/[\r\n]/.test(rejected.oldString) &&
+    rejected.oldString.trim().length > 0 && rejected.oldString.trim() === original.trim() && site.text === original.trim();
+  if (!parser && !ambiguous) return;
+  return {kind:parser ? "parser" : "ambiguous edit", path:site.file, line:site.line, original,
+    ...(parser && {caret:contract.parser.caret}), failure:contract.failure,
+    before:lines.slice(Math.max(0,site.line-5),site.line-1), after:lines.slice(site.line,site.line+4)};
+}
+
+export function checkedRepairTarget(recovery, files, paths) {
+  const latest = recovery?.latestCheck;
+  const end = latest?.contract?.endOfInput;
+  if (!end) {
+    const line = checkedRepairLine(recovery, files, paths);
+    if (line) return line;
+    const contract = latest?.contract;
+    if (recovery?.focusPublicCheck && latest?.snapshot === recovery.currentCandidate &&
+        contract?.sites?.length && contract.sites.every(site => !paths.includes(site.file)) &&
+        (contract.page || /(?:expected:|actual:|Expected values to be)/i.test(contract.failure))) {
+      const sources = paths.filter(name => typeof files[name] === "string").map(name => ({path:name,lines:files[name].split("\n")}));
+      const size = sources.reduce((sum,s) => sum + Buffer.byteLength(files[s.path]),0);
+      if (sources.length && size <= 24000 && sources.every(s => s.lines.length <= 600)) {
+        const publicLines = contract.sites.flatMap(site => {
+          const ref = files[site.file];
+          if (typeof ref !== "string" || !Number.isSafeInteger(site.line)) return [];
+          const rows = ref.split("\n");
+          const start = Math.max(0,site.line-3);
+          return [{path:site.file,startLine:start+1,lines:rows.slice(start,site.line+1).map(s=>s.slice(0,320))}];
+        });
+        const literals = [...new Set(contract.sites.flatMap(site => [...site.text.matchAll(/["']([^"'\n]{3,80})["']/g)]
+          .map(m=>m[1].replace(/\/$/,"")).filter(s=>s.length>=3 && /[\w]/.test(s))))];
+        const matches = sources.flatMap(s => s.lines.map((text,i) => ({path:s.path,line:i+1,
+          literals:literals.filter(value=>text.toLowerCase().includes(value.toLowerCase()))})))
+          .filter(row=>row.literals.length).sort((a,b)=>b.literals.length-a.literals.length).slice(0,10);
+        return {kind:"public source selection",sources,publicLines,matches,contract};
+      }
+    }
+    const rejected = recovery?.rejectedEdit;
+    const source = files[rejected?.path];
+    if (!latest?.snapshot || latest.snapshot !== recovery.currentCandidate || !paths.includes(rejected?.path) ||
+        rejected.reason !== "was missing" || !rejected.references?.length || typeof source !== "string" ||
+        !source.length || Buffer.byteLength(source) > 20000) return;
+    const lines = source.split("\n");
+    if (lines.length > 600) return;
+    return {kind:"source selection", path:rejected.path, lines, contract:latest.contract,
+      rejectedReference:rejected.references, failure:latest.diagnostic?.slice(0,600)};
+  }
+  if (!latest.snapshot || latest.snapshot !== recovery.currentCandidate || !paths.includes(end.file) ||
+      typeof files[end.file] !== "string" || !Number.isSafeInteger(end.line)) return;
+  const rows = files[end.file].split("\n");
+  if (end.line < rows.length - 1 || end.line > rows.length + 1) return;
+  const first = Math.max(0, rows.length - 18);
+  const original = rows.slice(first).join("\n");
+  if (original.length > 4096) return;
+  return {kind:"end of input", path:end.file, startLine:first + 1, endLine:rows.length,
+    original, before:rows.slice(Math.max(0, first - 4), first), failure:latest.contract.failure};
+}
+
+async function buildAcceptancePlan({payload, task, sources, url, apiKey, signal, beforeRequest, receiptHome, onReceipt, onTiming}) {
+  const refs = sources.filter(row => row.role === "read-only reference" && typeof row.text === "string" && row.text.length)
+  if (!refs.some(row => /\.[cm]?[jt]sx?$/.test(row.path))) return []
+  const fields = {source:{type:"string",enum:refs.map(row=>row.path)},line:{type:"integer",minimum:1},observable:{type:"string"},
+    design:{type:"string"},target:{type:"string",enum:task.files}}
+  const request = {...payload, options:{...payload.options,num_predict:Math.min(1100,Math.floor(payload.options.num_ctx/8))},
+    format:{type:"object",required:["criteria"],additionalProperties:false,properties:{criteria:{type:"array",minItems:1,maxItems:10,
+      items:{type:"object",required:Object.keys(fields),additionalProperties:false,properties:fields}}}},
+    messages:[{role:"system",content:"Write a concise implementation plan for this branch before changing code. For each distinct public acceptance criterion, cite its source file and line, state the observable result a check should see, select the editable target file, and describe the concrete implementation mechanism that will satisfy it. Account for interactions among operations and for required public interfaces. Include only criteria belonging to this branch. Keep each design specific and independently checkable."},
+      {role:"user",content:JSON.stringify({request:task.request,allowedPaths:task.files,editable:sources.filter(row=>task.files.includes(row.path)),
+        publicReferences:refs.map(row=>({path:row.path,lines:row.text.split("\n").map((line,i)=>[i+1,line])}))})}]};
+  const body = JSON.stringify(request);
+  if (Math.ceil(Buffer.byteLength(body)*1.3/4)+request.options.num_predict+Math.min(2048,Math.floor(request.options.num_ctx/8))>request.options.num_ctx) return [];
+  await beforeRequest?.(body,"acceptance-plan");
+  const response = await openOllamaStream(ollamaEndpoint(url,"chat"),apiKey,body,signal);
+  if (response.statusCode < 200 || response.statusCode >= 300) { response.destroy(); throw new Error("Ollama returned HTTP "+response.statusCode); }
+  let value;
+  try { value=await readOllamaProposal(response,onTiming,receiptHome,row=>onReceipt?.({...row,purpose:"acceptance-plan"})); }
+  catch(error) { if(error instanceof ProposalCutoff || error instanceof SyntaxError) return []; throw error; }
+  if (!Array.isArray(value?.criteria)) return [];
+  return value.criteria.slice(0,10).flatMap(row=>{
+    const reference=refs.find(source=>source.path===row?.source);
+    if (!reference || !task.files.includes(row.target) || !Number.isSafeInteger(row.line) || row.line<1 ||
+        typeof row.observable!=="string" || typeof row.design!=="string") return [];
+    const line=reference.text.split("\n")[row.line-1];
+    if (line === undefined) return [];
+    return [{source:reference.path,line:row.line,observable:row.observable.slice(0,400),design:row.design.slice(0,600),
+      target:row.target,evidence:line.trim().slice(0,500)}];
+  });
+}
+
+export async function reviewVerifiedAlternative(options, evidence, purpose) {
+  const {
+    url,
+    apiKey,
+    model,
+    think,
+    thinkModeEnabled,
+    contextWindow,
+    receiptHome,
+    signal,
+    onTiming,
+    onReceipt,
+    beforeRequest
+  } = options;
+  const request = {
+    model,
+    stream: true,
+    think: thinkModeEnabled && !thinkModeEnabled() ? false : think,
+    truncate: false,
+    shift: false,
+    options: { temperature: 0, num_ctx: contextWindow, num_predict: 180 },
+    format: {
+      type: "object",
+      additionalProperties: false,
+      required: ["reason", "keepCandidate"],
+      properties: { reason: { type: "string" }, keepCandidate: { type: "boolean" } }
+    },
+    messages: [
+      {
+        role: "system",
+        content:
+          purpose === "integration-operation-review"
+            ? "Review two scoped implementations against the observed native error. The paths show which calls the source can execute under each guard, assuming earlier calls return. Inspect the actual receiver, choices of arguments, fallback and verification outcomes. Select the proposed checkpoint only if it preserves each intended result and corrects the failing operation. The project checks will run again."
+            : "Act as the worker reviewing a private checkpoint for the stated task. First read the requested storage semantics. Compare the two actual verification outcomes, including failures logged by the application. Choose the implementation that better preserves successful operations under that requirement. Keep the proposed checkpoint only if its behavior and change are supported by those observations. Public and integration verification will run again."
+      },
+      { role: "user", content: JSON.stringify(evidence) }
+    ]
+  };
+  const body = JSON.stringify(request);
+  await beforeRequest?.(body, purpose);
+  const response = await openOllamaStream(ollamaEndpoint(url, "chat"), apiKey, body, signal);
+  if (response.statusCode < 200 || response.statusCode >= 300) {
+    response.destroy();
+    throw new Error("Ollama returned HTTP " + response.statusCode);
+  }
+  return await readOllamaProposal(response, onTiming, receiptHome, (r) => onReceipt?.({ ...r, purpose }));
+}
+
+export async function ollamaProposal({ url, apiKey, model, think, thinkModeEnabled, thinkingPolicy, contextWindow = 12288, receiptHome, task, files, diagnostic, recovery, initialEdits = false, diagnoses, acceptance, independent, statement, previousStatement, actionCheck, integrationIssue, signal, onCutoff, onTiming, onReceipt, beforeRequest }) {
   if (!Number.isSafeInteger(contextWindow) || contextWindow < 1) throw new Error("Invalid effective Ollama worker context for " + model);
-  const encodeFiles = Object.entries(files).map(([path, text]) => ({ path, text }));
+  const encodeFiles = Object.entries(files).map(([path, text]) =>
+    ({ path, role: task.files.includes(path) ? "editable source" : "read-only reference", text }));
   const scopedRepair = !!recovery?.latestCheck?.snapshot && recovery.latestCheck.snapshot === recovery.currentCandidate;
+  const parserLine = checkedRepairTarget(recovery, files, task.files);
+  const tail = parserLine?.kind === "end of input";
+  const publicSelection = parserLine?.kind === "public source selection";
+  const selection = publicSelection || parserLine?.kind === "source selection";
+  const selections = selection ? (publicSelection ? parserLine.sources : [parserLine]) : [];
+  const maxLines = selection && Math.max(...selections.map(s=>s.lines.length));
+  const selectLine = selection && {type:"integer",minimum:1,maximum:maxLines};
+  const region = selection && {type:"object",additionalProperties:false,required:["startLine","lineCount","replacementText"],
+    properties:{startLine:selectLine,lineCount:{type:"integer",minimum:1,maximum:Math.min(48,maxLines)},replacementText:{type:"string"}}};
+  const lineRepair = parserLine && (publicSelection
+    ? {type:"object",additionalProperties:false,required:["path","regions"],properties:{path:{type:"string",enum:selections.map(s=>s.path)},
+      regions:{type:"array",minItems:1,maxItems:6,items:region}}}
+    : selection
+    ? {type:"object", additionalProperties:false, required:["path","startLine","lineCount","replacementText"],
+      properties:{path:{type:"string",enum:selections.map(s=>s.path)},startLine:selectLine,
+        lineCount:{type:"integer",minimum:1,maximum:Math.min(48,maxLines)},replacementText:{type:"string"}}}
+    : tail
+    ? {type:"object", additionalProperties:false, required:["path","startLine","endLine","replacementText"],
+      properties:{path:{type:"string",enum:[parserLine.path]},startLine:{type:"integer",enum:[parserLine.startLine]},
+        endLine:{type:"integer",enum:[parserLine.endLine]},replacementText:{type:"string"}}}
+    : {type:"object", additionalProperties:false, required:["path","line","replacementLine"],
+      properties:{path:{type:"string",enum:[parserLine.path]},line:{type:"integer",enum:[parserLine.line]},replacementLine:{type:"string"}}});
+  const rewrite = scopedRepair && recovery?.rejectedEdit?.reason === "was missing" ? recovery.rejectedEdit.path : undefined;
+  const editable = task.files.filter(file => file !== rewrite && typeof files[file] === "string");
   const pathSchema = { type: "string", enum: task.files };
   const completeFile = { type: "object", additionalProperties: false, required: ["path", "content"],
     properties: { path: pathSchema, content: { type: "string" } } };
   const editedFile = { type: "object", additionalProperties: false, required: ["path", "edits"],
-    properties: { path: pathSchema, edits: { type: "array", minItems: 1, items: {
+    properties: { path: {type: "string", enum: editable}, edits: { type: "array", minItems: 1, items: {
       type: "object", additionalProperties: false, required: ["oldString", "newString"],
       properties: { oldString: { type: "string", minLength: 1 }, newString: { type: "string" } },
     } } } };
@@ -420,18 +604,155 @@ export async function ollamaProposal({ url, apiKey, model, think, thinkModeEnabl
     options: { temperature: 0, num_ctx: contextWindow, num_predict: Math.min(3072, Math.max(1, Math.floor(contextWindow / 4))) },
     format: {
       type: "object", additionalProperties: false, required: ["files"],
-      properties: { files: { type: "array", minItems: 1, items: scopedRepair ? { anyOf: [editedFile, completeFile] } : completeFile } },
+      properties: { files: { type: "array", minItems: 1, items: lineRepair ?? ((scopedRepair || initialEdits) && editable.length ? { anyOf: [editedFile, completeFile] } : completeFile) } },
     },
     messages: [{
       role: "system",
-      content: scopedRepair
-        ? "Repair the latest failing check on this candidate. Return JSON with a files array. For a localized change use {path,edits:[{oldString,newString}]}; copy a unique exact oldString from the current file. Edits run in order. A complete {path,content} is available for a new file or a necessary rewrite. Use only allowed paths and preserve other behavior."
-        : "Implement the requested code change. Return JSON with a files array of {path,content} for files you change. Use exactly the allowed paths. Each content is the complete file. Context-only files cannot be edited. Preserve unrelated behavior.",
+      content: publicSelection ? "Implement the correction for the observed public behavior, using the current editable files. The diagnosis is a hypothesis to check against the source and the requirements. Return a files array with {path,regions:[{startLine,lineCount,replacementText}]} for each changed file. Select the actual cause, including related initialization, reads or writes as needed. For each region use the original numbered source, up to 48 existing lines. Regions in the same file must be disjoint. Preserve passing behavior. A formatting-only change cannot repair a failing behavior check." :
+        selection ? "Your previous edit copied text from a read-only reference. " +
+        "Select a relevant region in the numbered editable source. Return {path,startLine,lineCount,replacementText} in the files array for each file you change. Source lines are numbered from 1. lineCount is the number of existing lines to replace, up to 48. Keep other source intact and omit display numbers in replacementText." :
+        tail ? "The runtime reached the end of the checked file with incomplete syntax. Return its corrected final source region as {path,startLine,endLine,replacementText} in the files array. The preceding lines are read-only context. Earlier checks identify behavior to preserve as you repair this region." :
+        parserLine ? (parserLine.kind === "parser" ? "The runtime parser rejected a line in the current candidate." :
+        "Your proposed edit matched multiple lines. The failing public check identified the occurrence shown here.") +
+        " Return a files array with exactly its path, line number and the complete corrected replacementLine. Preserve indentation and intended behavior. The surrounding lines show context. Do not include a display prefix, backticks or other lines." : scopedRepair
+        ? "Repair the latest failing check on this candidate. Return JSON with a files array. For a localized change use {path,edits:[{oldString,newString}]}; copy a unique exact oldString from the current file. Edits run in order. A complete {path,content} is available for a new file or a necessary rewrite. Use only allowed paths and preserve other behavior." +
+          " Public check inputs describe expected behavior. Draw edit anchors from the named editable source." +
+          (rewrite ? " The previous anchor was absent. To change " + JSON.stringify(rewrite) + " now, supply the complete corrected file based on its current text." : "")
+        : initialEdits && editable.length
+          ? "Implement the requested change within the editable source. Return a files array. Prefer {path,edits:[{oldString,newString}]} for changes to existing code. Copy a unique exact oldString from that editable file. Keep existing working code around each change. For a new file or a necessary rewrite use {path,content} with its complete source. Read-only references define the expected behavior."
+          : "Implement the requested code change. Return JSON with a files array of {path,content} for files you change. Use exactly the allowed paths. Each content is the complete file. Context-only files cannot be edited. Preserve unrelated behavior.",
     }, {
       role: "user",
-      content: JSON.stringify({ request: task.request, allowedPaths: task.files, files: encodeFiles, previousFailure: diagnostic, recovery }),
+      content: JSON.stringify(publicSelection ? {request:task.request,allowedPaths:selections.map(s=>s.path),editableSources:selections.map(s=>({path:s.path,lines:s.lines.map((text,i)=>[i+1,text])})),
+          publicLines:parserLine.publicLines,contract:parserLine.contract,requirements:encodeFiles.filter(f=>/\.(?:md|rst|txt)$/i.test(f.path)).slice(0,3).map(f=>({path:f.path,text:f.text?.slice(0,4000)})),previousChecks:recovery.previousChecks,
+          passedRequirements:recovery.passedRequirements,previousFailure:diagnostic.slice(-600),currentCandidate:recovery.currentCandidate}
+        : parserLine ? {request:task.request, allowedPaths:[parserLine.path], [selection ? "editableSource" : tail ? "sourceTail" : parserLine.kind === "parser" ? "parserLine" : "checkedLine"]:selection
+          ? {path:parserLine.path, lines:parserLine.lines.map((text,i) => [i+1,text]), contract:parserLine.contract, failure:parserLine.failure} : parserLine,
+        previousFailure:diagnostic.slice(-600), previousChecks:recovery.previousChecks, currentCandidate:recovery.currentCandidate}
+        : { request: task.request, allowedPaths: task.files, files: encodeFiles, previousFailure: diagnostic, recovery }),
     }],
   };
+  if (independent) {
+    payload.messages = [
+      {role:"system",content:"Develop a fresh implementation of the requested behavior from the original project files and public requirements. Build your own design for all required behavior. The observed checks come from a separate unpublished attempt. Use those observations to verify that your new design covers each constraint, including interactions among operations. Preserve required interfaces and behavior already demonstrated by passing checks. Return the complete content of every editable file your implementation changes."},
+      {role:"user",content:JSON.stringify({request:task.request,allowedPaths:task.files,files:encodeFiles,priorAttempt:independent})},
+    ];
+    payload.format.properties.files.items=completeFile;
+  }
+  if (integrationIssue) {
+    const targets=[...new Set(integrationIssue.sites.map(s=>s.file).filter(f=>editable.includes(f)))];
+    if (!targets.length) throw new Error("No owned implementation frame for the integration failure.");
+    const windows=integrationIssue.sites.filter(s=>targets.includes(s.file)).map(s=>({file:s.file,lines:files[s.file].split("\n")
+      .map((text,i)=>[i+1,text]).filter(([n])=>n>=s.line-12 && n<=s.line+7)}));
+    const row={type:"object",additionalProperties:false,required:["oldString","newString"],properties:{
+      oldString:{type:"string",minLength:1},newString:{type:"string"}}};
+    payload.format.properties.files.maxItems=targets.length;
+    payload.format.properties.files.items={type:"object",additionalProperties:false,required:["path","edits"],
+      properties:{path:{type:"string",enum:targets},edits:{type:"array",minItems:1,maxItems:3,items:row}}};
+    payload.messages=[{role:"system",content:"Repair the observed integration failure in your previously verified source. Inspect the actual input to the failing operation and the statements that compute it. Return the smallest exact oldString/newString change that corrects the cause. Preserve existing successful checks."},
+      {role:"user",content:JSON.stringify({request:task.request,observed:integrationIssue,checkedSource:windows})}];
+    const group=integrationIssue.sites.find(s=>s.adjacentCalls && targets.includes(s.file));
+    if(group){
+      payload.format.properties.files.maxItems=1;
+      payload.format.properties.files.items.properties.path.enum=[group.file];
+      payload.format.properties.files.items.properties.edits.maxItems=1;
+      row.properties.oldString={type:"string",enum:[group.adjacentCalls.text]};
+      payload.messages=[{role:"system",content:"Rewrite the selected group of statements to correct the observed runtime failure. Trace which of its conditions can run on a single invocation. Preserve the different results required by the surrounding source. The original statement group is the exact edit anchor; supply the complete corrected group."},
+        {role:"user",content:JSON.stringify({observed:{code:group.code,meaning:group.meaning,site:group.line},path:group.file,
+          originalGroup:group.adjacentCalls,context:windows.find(w=>w.file===group.file)?.lines})}];
+    }
+  }
+  if (acceptance && !acceptance.criteria && !scopedRepair && !independent && !integrationIssue) {
+    if (thinkModeEnabled && !thinkModeEnabled()) payload.think=false;
+    acceptance.criteria=await buildAcceptancePlan({payload,task,sources:encodeFiles,url,apiKey,signal,beforeRequest,receiptHome,onTiming,onReceipt});
+  }
+  if (acceptance?.criteria?.length && (!parserLine || publicSelection)) {
+    const user=JSON.parse(payload.messages[1].content);
+    user.acceptancePlan=independent ? acceptance.criteria.map(({design,...criterion})=>criterion) : acceptance.criteria;
+    payload.messages[1].content=JSON.stringify(user);
+    if (!scopedRepair && !independent) payload.messages[0].content+=" Implement the checkable changes in your acceptance plan. Review the resulting interactions against all supplied public inputs before returning the proposal.";
+  }
+  if (publicSelection && diagnoses && !statement) {
+    const rejected=(recovery.previousChecks??[]).filter(row=>row.regression).slice(-2)
+      .map(({failure,regression,rejectedChanges})=>({failure,regression,rejectedChanges}));
+    const key=createHash("sha256").update(JSON.stringify([model,recovery.currentCandidate,recovery.latestCheck.command,recovery.latestCheck.contract.failure,rejected])).digest("hex");
+    const editContext=JSON.parse(payload.messages[1].content);
+    if (!Object.hasOwn(diagnoses,key)) {
+      const brief={request:task.request,requirements:editContext.requirements,check:recovery.latestCheck.command,observed:parserLine.contract,
+        failingPublicCall:parserLine.contract.sites.at(-1),
+        checkedSource:editContext.editableSources,publicCheck:encodeFiles.filter(f=>parserLine.publicLines.some(row=>row.path===f.path)).map(f=>({path:f.path,text:f.text.slice(0,6500)})),
+        earlierChecks:recovery.previousChecks,passedRequirements:recovery.passedRequirements,acceptancePlan:editContext.acceptancePlan,
+        rejectedRevisions:rejected};
+      const report={...payload,options:{...payload.options,num_predict:Math.min(560,Math.floor(contextWindow/8))},
+        format:{type:"object",additionalProperties:false,required:["expected","observed","cause","changes"],properties:{
+          expected:{type:"string"},observed:{type:"string"},cause:{type:"string"},
+          changes:{type:"array",minItems:1,maxItems:5,items:{type:"object",additionalProperties:false,required:["path","line","change"],
+            properties:{path:{type:"string",enum:selections.map(s=>s.path)},line:{type:"integer",minimum:1,maximum:maxLines},change:{type:"string"}}}}}},
+        messages:[{role:"system",content:"Write a brief engineering diagnosis of this failed public check. Identify the specific operation at failingPublicCall and its expected and observed behavior. Distinguish earlier successful steps from the failed operation. Compare available runtime observations with the values the public check requested. Follow the data through the checked implementation and preceding operations. Give a source-supported cause and the changes needed at their actual file and line, including related definitions or calls. Check the enclosing function and imports of any logged runtime error. Account for rejected revisions and choose a different correction where a proposed mechanism failed. Return the structured diagnosis only."},
+          {role:"user",content:JSON.stringify(brief)}]};
+      if (thinkModeEnabled && !thinkModeEnabled()) report.think=false;
+      const body=JSON.stringify(report);
+      await beforeRequest?.(body,"diagnosis");
+      const response=await openOllamaStream(ollamaEndpoint(url,"chat"),apiKey,body,signal);
+      if(response.statusCode<200 || response.statusCode>=300){response.destroy();throw new Error("Ollama returned HTTP "+response.statusCode);}
+      let value;
+      try { value=await readOllamaProposal(response,onTiming,receiptHome,r=>onReceipt?.({...r,purpose:"diagnosis"})); }
+      catch(error){ if(!(error instanceof ProposalCutoff))throw error; }
+      const locations=Array.isArray(value?.changes) ? value.changes.filter(row=>selections.some(s=>s.path===row?.path && Number.isSafeInteger(row.line) &&
+        row.line>=1 && row.line<=s.lines.length) && typeof row.change==="string").slice(0,5) : [];
+      diagnoses[key]=locations.length && ["expected","observed","cause"].every(k=>typeof value[k]==="string") ? {
+        expected:value.expected.slice(0,400),observed:value.observed.slice(0,400),cause:value.cause.slice(0,780),
+        changes:locations.map(r=>({path:r.path,line:r.line,change:r.change.slice(0,400)}))} : null;
+    }
+    editContext.diagnosis=diagnoses[key];
+    payload.messages[1].content=JSON.stringify(editContext);
+  }
+  if (statement) {
+    const module=files[statement.file];
+    const {progress,...observed}=recovery.latestCheck.contract;
+    const masked=module.slice(0,statement.start)+"/* replacement statement(s) */"+module.slice(statement.end);
+    const replacement={type:"object",additionalProperties:false,required:["body","imports"],properties:{body:{type:"string"},imports:{type:"array",maxItems:3,items:{type:"string"}}}};
+    const action=statement.refactor;
+    if (action) {
+      const select={...payload,options:{...payload.options,num_predict:80},format:{type:"object",additionalProperties:false,required:["strategy"],
+        properties:{strategy:{type:"string",enum:[action.id,"write-replacement"]}}},
+        messages:[{role:"system",content:action.callback ?
+          "Choose whether to use this private candidate. Compare the original check failure with the actual result of running the same check on the proposed changes. Review the shared binding, callback and public interface. Select the action if supported by the evidence. Choose write-replacement if the operation should remain independent or the behavior is still wrong." :
+          "Choose how to repair the checked source. Compare the reported runtime error to the exact code action preview. Select the code action if its import and replacement solve that error while preserving the original operation. Select write-replacement if the proposed transformation is unsuitable."},
+          {role:"user",content:JSON.stringify({check:recovery.latestCheck.command,observed:action.callback ?
+            {failure:observed.failure,setup:observed.setup,factory:observed.ignoredLocalPromises}:recovery.latestCheck.contract.runtime,selectedStatement:statement.previousStatement,
+            ...(previousStatement && {rejectedProposal:{failure:previousStatement.failure,body:previousStatement.body.slice(0,4000)}}),
+            ...(actionCheck && {verifiedAlternative:actionCheck}),
+            action:{id:action.id,description:action.description,add:action.importText,replace:action.before,with:action.after,
+              ...(action.callback && {callback:{file:statement.file,line:action.callback.line,insertBefore:action.callback.anchor,insert:action.callback.insert,reads:action.callback.shared}})}})}]};
+      if (action.callback && actionCheck) {
+        select.options.num_predict=160;
+        select.format={type:"object",additionalProperties:false,required:["reason","keepCandidate"],properties:{
+          reason:{type:"string"},keepCandidate:{type:"boolean"}}};
+        select.messages=[{role:"system",content:"Choose a private checkpoint for further testing. Keep the candidate if it improves the observed check and preserves the public interface. Reject it if you identify a concrete incompatibility or lost checked behavior. This decision authorizes further verification only. Publication is gated separately by the rest of the public checks."},
+          {role:"user",content:JSON.stringify({question:"Should this checked candidate be retained for the remaining verification?",approvedCheck:actionCheck.command,
+            previousCheckpoint:{verdict:"FAIL",observed:observed.failure},
+            proposedCheckpoint:{verdict:actionCheck.exit===0?"PASS":"FAIL",processExit:actionCheck.exit,...(actionCheck.exit!==0 && {failure:actionCheck.diagnostic}),
+              change:[{before:action.before,after:action.after},{insertBefore:action.callback.anchor,statement:action.callback.insert}],
+              sharedBindings:action.callback.shared,unchangedPublicFactory:statement.signature},receipt:actionCheck.outputPath})}];
+      }
+      if (thinkModeEnabled && !thinkModeEnabled()) select.think=false;
+      const body=JSON.stringify(select);
+      await beforeRequest?.(body,"select-code-action");
+      const response=await openOllamaStream(ollamaEndpoint(url,"chat"),apiKey,body,signal);
+      if (response.statusCode<200 || response.statusCode>=300) { response.destroy(); throw new Error("Ollama returned HTTP "+response.statusCode); }
+      let choice;
+      try { choice=await readOllamaProposal(response,onTiming,receiptHome,row=>onReceipt?.({...row,purpose:"select-code-action"})); }
+      catch(error) { if (!(error instanceof SyntaxError||error instanceof ProposalCutoff)) throw error; }
+      if (action.callback && actionCheck ? choice?.keepCandidate===true : choice?.strategy===action.id) return {codeAction:action.id};
+    }
+    payload.format=replacement;
+    payload.messages=[{role:"system",content:"Repair the missing statement in this scoped module to satisfy the public check. Its previous implementation produced the reported discrepancy. Replace the gap with one or more complete statements. Preserve the surrounding statements and their existing interactions; account for the actual data observed by the public verifier. Use the values and APIs available in the actual module scope. If a new module import is necessary, return complete import declarations separately. Preserve the checked requirements. Return the body and imports."},
+      {role:"user",content:JSON.stringify({request:task.request,check:recovery.latestCheck.command,observed,criteria:acceptance?.criteria,
+        selectedFunction:{file:statement.file,name:statement.name,signature:statement.signature,from:statement.from,to:statement.to,previousStatement:statement.previousStatement},
+        ...(previousStatement && {rejectedProposal:{failure:previousStatement.failure,body:previousStatement.body.slice(0,4000),instruction:"This proposed replacement failed verification. Use the existing declarations shown in the unchanged surrounding module and correct this proposal before retrying."}}),
+        project:encodeFiles.map(f=>({...f,text:f.path===statement.file?masked:f.text}))})}];
+  }
   const original = payload.messages;
   const selectedThinking = payload.think;
   const estimate = value => Math.ceil(Buffer.byteLength(JSON.stringify(value)) * 1.3 / 4);
@@ -490,7 +811,9 @@ export async function ollamaProposal({ url, apiKey, model, think, thinkModeEnabl
     if (draft) onCutoff?.("continue-proposal");
     else if (prior) onCutoff?.("continue-thinking");
     previousSize = currentSize;
-    const response = await openOllamaStream(ollamaEndpoint(url, "chat"), apiKey, JSON.stringify(payload), signal);
+    const body = JSON.stringify(payload);
+    await beforeRequest?.(body,statement ? "checked-statement" : independent ? "independent-proposal" : "proposal");
+    const response = await openOllamaStream(ollamaEndpoint(url, "chat"), apiKey, body, signal);
     if (response.statusCode < 200 || response.statusCode >= 300) {
       response.destroy();
       throw new Error("Ollama returned HTTP " + response.statusCode);
@@ -546,7 +869,18 @@ export async function ollamaProposal({ url, apiKey, model, think, thinkModeEnabl
   }
 }
 
-function validateProposal(proposal, paths, files, scopedRepair) {
+export class RejectedAnchor extends Error {
+  constructor(path, index, anchor, reason, references = []) {
+    const origin = references.length ? " That exact text occurs in read-only reference " +
+      references.map(site => JSON.stringify(site.path) + " at line " + site.line).join(", ") + "." : "";
+    super(`Edit anchor in ${JSON.stringify(path)} ${reason}.${origin} Choose a different unique exact span from the supplied file, or return its complete corrected content.`);
+    this.rejectedEdit = {path, index, reason, oldString: anchor.slice(0, 512),
+      ...(references.length && { references }), ...(anchor.length > 512 && {excerpt: true}),
+      sha256: createHash("sha256").update(anchor).digest("hex")};
+  }
+}
+
+export function validateProposal(proposal, paths, files, scopedRepair, rejectedEdit, parserLine, initialEdits = false) {
   if (!Array.isArray(proposal?.files) || !proposal.files.length) {
     throw new Error("Return a files array with at least one complete file proposal.");
   }
@@ -560,17 +894,75 @@ function validateProposal(proposal, paths, files, scopedRepair) {
     if (seen.has(file.path)) throw new Error(`Proposed path ${path} appears more than once.`);
     seen.add(file.path);
     let content = file.content;
+    if (parserLine?.kind === "source selection" || parserLine?.kind === "public source selection") {
+      const selected = parserLine.kind === "source selection" ? parserLine : parserLine.sources.find(s => s.path === file.path);
+      const multi = parserLine.kind === "public source selection";
+      const keys = multi ? ["path","regions"] : ["path","startLine","lineCount","replacementText"];
+      if (!scopedRepair || !selected || file.path !== selected.path || files[file.path] !== selected.lines.join("\n") ||
+          Object.keys(file).some(key=>!keys.includes(key))) throw new Error("The selected source or its required fields do not match this checked candidate.");
+      const regions=multi ? file.regions : [file];
+      if (!Array.isArray(regions) || !regions.length || regions.length>6) throw new Error("Select one through six disjoint source regions.");
+      const rows=[...selected.lines];
+      const crlf=files[file.path].includes("\r\n") && !/(?<!\r)\n/.test(files[file.path]);
+      let next=rows.length+1;
+      for(const row of [...regions].sort((a,b)=>(b?.startLine??0)-(a?.startLine??0))){
+        const {startLine,lineCount,replacementText}=row??{};
+        const endLine=startLine+lineCount-1;
+        if (!Number.isSafeInteger(startLine) || !Number.isSafeInteger(lineCount) || startLine<1 || lineCount<1 ||
+            lineCount>48 || endLine>=next || typeof replacementText!=="string" || replacementText.includes("\0") || replacementText.length>8192 ||
+            (multi && Object.keys(row).some(k=>!["startLine","lineCount","replacementText"].includes(k))))
+          throw new Error("Select disjoint existing source lines using a startLine and a lineCount from 1 through 48.");
+        const replacement=crlf ? replacementText.replace(/\r?\n/g,"\r\n").replace(/\r?$/,endLine<selected.lines.length ? "\r":"") : replacementText;
+        rows.splice(startLine-1,lineCount,...(replacementText?[replacement]:[]));
+        next=startLine;
+      }
+      content=rows.join("\n");
+    } else if (parserLine?.kind === "end of input" || Object.hasOwn(file, "replacementText")) {
+      if (!scopedRepair || parserLine?.kind !== "end of input" || file.path !== parserLine.path ||
+          file.startLine !== parserLine.startLine || file.endLine !== parserLine.endLine || typeof file.replacementText !== "string" ||
+          file.replacementText.includes("\0") || file.replacementText.length > 8192 ||
+          Object.keys(file).some(key => !["path","startLine","endLine","replacementText"].includes(key))) {
+        throw new Error("Return replacementText for exactly the current checked source region.");
+      }
+      const rows = files[file.path].split("\n");
+      if (rows.length !== file.endLine || rows.slice(file.startLine - 1).join("\n") !== parserLine.original)
+        throw new Error("The checked source region has changed.");
+      const replacement = files[file.path].includes("\r\n") && !/(?<!\r)\n/.test(files[file.path])
+        ? file.replacementText.replace(/\r?\n/g, "\r\n") : file.replacementText;
+      content = [...rows.slice(0, file.startLine - 1), replacement].join("\n");
+    } else if (parserLine || Object.hasOwn(file, "replacementLine")) {
+      if (!scopedRepair || !parserLine || file.path !== parserLine.path || file.line !== parserLine.line ||
+          typeof file.replacementLine !== "string" || /[\r\n\0]/.test(file.replacementLine) || file.replacementLine.length > 4096 ||
+          Object.hasOwn(file,"content") || Object.hasOwn(file,"edits")) throw new Error("Return one replacement line at the checked source location.");
+      const lines = files[file.path].split("\n");
+      const old = lines[file.line - 1];
+      if (old === undefined || old.replace(/\r$/, "") !== parserLine.original) throw new Error("The checked source line has changed.");
+      lines[file.line - 1] = file.replacementLine + (old.endsWith("\r") ? "\r" : "");
+      content = lines.join("\n");
+    }
     if (Object.hasOwn(file, "edits")) {
+      if (scopedRepair && rejectedEdit?.reason === "was missing" && rejectedEdit.path === file.path)
+        throw new Error(`A previous anchor was absent in ${path}. Supply its complete corrected content from the current file.`);
       content = files[file.path];
-      if (!scopedRepair || Object.hasOwn(file, "content") || !Array.isArray(file.edits) || !file.edits.length || typeof content !== "string") {
+      if (!(scopedRepair || initialEdits) || Object.hasOwn(file, "content") || !Array.isArray(file.edits) || !file.edits.length || typeof content !== "string") {
         throw new Error(`Use exact edits only on an existing checked candidate in ${path}, or supply its complete content.`);
       }
-      for (const edit of file.edits) {
+      for (const [index, edit] of file.edits.entries()) {
         if (typeof edit?.oldString !== "string" || !edit.oldString || typeof edit.newString !== "string")
           throw new Error(`Each edit to ${path} needs a nonempty oldString and a newString.`);
         const at = content.indexOf(edit.oldString);
-        if (at < 0 || at !== content.lastIndexOf(edit.oldString))
-          throw new Error(`Edit anchor in ${path} ${at < 0 ? "was missing" : "matches multiple locations"}. Use a unique exact span from the current candidate.`);
+        if (at < 0 || at !== content.lastIndexOf(edit.oldString)) {
+          const references = [];
+          if (at < 0) {
+            for (const [name, text] of Object.entries(files)) {
+              if (paths.includes(name) || typeof text !== "string") continue;
+              const match = text.indexOf(edit.oldString);
+              if (match >= 0) references.push({path:name, line:text.slice(0, match).split("\n").length});
+              if (references.length === 2) break;
+            }
+          }
+          throw new RejectedAnchor(file.path, index, edit.oldString, at < 0 ? "was missing" : "matches multiple locations", references);
+        }
         content = content.slice(0, at) + edit.newString + content.slice(at + edit.oldString.length);
       }
     }
@@ -804,7 +1196,8 @@ export async function runParallelRepair({
             onReceipt: receipt => report({ phase: "proposal-output", branch: branch.name, model: current, snapshot: candidate, ...receipt }),
             onTiming: timing => report({ phase: "generation-timing", branch: branch.name, model: current, timing }),
             onCutoff: reason => report({ phase: "proposal-cutoff", reason, branch: branch.name, model: current, snapshot: candidate }),
-            task: branch, files, diagnostic, recovery, signal }), branch.files, files, scopedRepair);
+            task: branch, files, diagnostic, recovery, signal }), branch.files, files, scopedRepair, recovery?.rejectedEdit,
+            checkedRepairTarget(recovery, files, branch.files));
           signal?.throwIfAborted();
           if (scopedRepair && candidateTree() !== candidate) {
             return { branch: branch.name, model: current, diagnostic: "The checked worker candidate changed while the proposal was being generated. No repair was applied.", ...checkEvidence() };
@@ -970,4 +1363,96 @@ export async function runParallelRepair({
     if (cleanupErrors.length) throw new AggregateError(cleanupErrors, "Could not remove isolated worktrees at " + scratch);
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+export async function reviewPublicRecord({
+  review,
+  model,
+  url,
+  apiKey,
+  contextWindow,
+  think,
+  signal,
+  beforeRequest,
+  receiptHome,
+  onReceipt
+}) {
+  const { kind, file, context, before, after, fields, requirements, relatedReturns, collection } = review;
+  const prompt =
+    kind === "input-type"
+      ? "Select the implementation that enforces the input type in the public operation. A non-string JSON number may be converted into a valid-looking string. Compare the two examples, valid and invalid, to the public input type and following validation. Cite the relevant requirement line and select the exact expression to use."
+      : collection
+        ? "Select a consistent public representation for the same resource across these operations. Read the public shape, actual record insertion and other result expressions. When creating a collection member and returning it, choose the complete declared public record if it satisfies all specified result guarantees. Keep a separate reduced representation when prescribed by an explicit acknowledgement, visibility boundary or limited response schema. Do not infer exclusivity from a minimum guarantee or from an unrelated input constraint. Never return fields beyond the public record. Cite the public line and choose the exact expression."
+        : "Select the result expression for the public operation. Identify the declared public record and compare the successful results of related creation, collection and update operations. For operations returning a resource, use a consistent record representation including its documented fields. An operation promising a response with certain properties guarantees those properties; only or exactly specifies an exclusive projection. Preserve a distinct acknowledgement, summary or limited/nonpublic result when the requirements specify one. Never expose a field outside the public declaration. Cite the relevant requirement line and select the exact expression to use.";
+  const lines = requirements
+    .split("\n")
+    .map((text, i) => ({ line: i + 1, text }))
+    .filter((row) => row.text.trim());
+  const behavior =
+    kind === "input-type"
+      ? {
+          probe: "evaluate the two shown normalization expressions",
+          inputs: [
+            { type: "string", value: " x ", current: "x", proposed: "x" },
+            { type: "number", value: 7, current: "7", proposed: "" }
+          ]
+        }
+      : { declaredPublicKeys: fields, currentResult: before, alternativeResult: after };
+  const body = JSON.stringify({
+    model,
+    stream: true,
+    think: think === null ? undefined : think,
+    options: { temperature: 0, num_ctx: contextWindow, num_predict: 420 },
+    format: {
+      type: "object",
+      additionalProperties: false,
+      required: ["requirementLine", "reason", "selectedExpression"],
+      properties: {
+        requirementLine: { type: "integer", enum: lines.map((r) => r.line) },
+        reason: { type: "string" },
+        selectedExpression: { type: "string", enum: [before, after] }
+      }
+    },
+    messages: [
+      { role: "system", content: prompt },
+      {
+        role: "user",
+        content: JSON.stringify({
+          kind,
+          publicRequirements: lines,
+          comparison: behavior,
+          checkedSource: { file, context, relatedReturns, collection },
+          current: before,
+          proposed: after
+        })
+      }
+    ]
+  });
+  if (
+    Math.ceil((Buffer.byteLength(body) * 1.3) / 4) + 420 + Math.min(2048, Math.floor(contextWindow / 8)) >
+    contextWindow
+  )
+    return { selected: false, reason: "context limit" };
+  await beforeRequest(body, "public-record-review");
+  const response = await openOllamaStream(ollamaEndpoint(url, "chat"), apiKey, body, signal);
+  if (response.statusCode < 200 || response.statusCode >= 300) {
+    response.destroy();
+    throw new Error("Ollama returned HTTP " + response.statusCode);
+  }
+  let choice;
+  try {
+    choice = await readOllamaProposal(response, undefined, receiptHome, (row) =>
+      onReceipt?.({ ...row, purpose: "public-record-review" })
+    );
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof ProposalCutoff)
+      return { selected: false, reason: "incomplete review" };
+    throw error;
+  }
+  const line = lines.find((row) => row.line === choice?.requirementLine);
+  return {
+    selected: !!line && choice?.selectedExpression === after,
+    requirement: line,
+    reason: String(choice?.reason ?? "").slice(0, 800)
+  };
 }

@@ -11,6 +11,18 @@ finish = runner["finish_index"]
 
 
 class IndexReceipt(unittest.TestCase):
+    def test_terminal_log_waits_for_same_session_without_inventing_a_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "backend.log"
+            other = 'message="sovereign verified" session.id=ses_other checkpoint=x\n'
+            target = 'message="sovereign verified" session.id=ses_test checkpoint=y\n'
+            log.write_text(other)
+            with patch("time.sleep", side_effect=lambda _: log.write_text(other + target)) as poll:
+                self.assertEqual(runner["wait_for_terminal_log"](log, "ses_test"), other + target)
+                poll.assert_called_once()
+            log.write_text(other)
+            self.assertEqual(runner["wait_for_terminal_log"](log, "ses_test", 0), other)
+
     def test_production_session_requires_ready_vectors(self):
         for final, vectors, reason in [("Complete", True, None), ("Complete", False, "no-vector-data"),
                                        ("Error", True, "error"), ("Disabled", False, "disabled"),
