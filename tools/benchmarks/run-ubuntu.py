@@ -235,10 +235,16 @@ def fixture_decision(pending, kind, messages, workspace, editable, checks):
             plan = data["sqliteSchema"]
             if not (confinement == "read-only source and disposable SQLite snapshots" and meta.get("sqliteSchema") == plan
                     and re.fullmatch(r"python3? -m unittest [A-Za-z_][A-Za-z0-9_.]*", command or "")
-                    and isinstance(plan, dict) and set(plan) == {"version", "constraints"}
+                    and isinstance(plan, dict) and set(plan) in ({"version", "constraints"}, {"version", "constraints", "unsupportedCli"})
                     and type(plan["version"]) is int and 0 <= plan["version"] <= 2147483647
                     and isinstance(plan["constraints"], list) and 1 <= len(plan["constraints"]) <= 32):
                 return False
+            if "unsupportedCli" in plan:
+                cli = plan["unsupportedCli"]
+                if not (isinstance(cli, dict) and set(cli) == {"file", "version"} and isinstance(cli["file"], str)
+                        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}\.py", cli["file"]) and cli["file"] in editable
+                        and type(cli["version"]) is int and cli["version"] == plan["version"] + 1 and cli["version"] <= 2147483647):
+                    return False
             for rule in plan["constraints"]:
                 keys = {"table", "column", "kind"}
                 if not isinstance(rule, dict) or rule.get("kind") not in {"not_null", "unique", "nonnegative", "foreign_key"}:

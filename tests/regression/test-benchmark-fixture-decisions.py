@@ -46,6 +46,14 @@ class FixtureDecisions(unittest.TestCase):
         self.check["metadata"]["sqliteSchema"] = {"version": 1, "constraints": []}
         self.assertFalse(self.decide("permission", self.check))
         self.check["metadata"]["sqliteSchema"] = plan
+        plan["unsupportedCli"] = {"file": self.target.name, "version": 3}
+        self.assertTrue(self.decide("permission", self.check))
+        plan["unsupportedCli"]["file"] = "../implementation.py"
+        self.assertFalse(self.decide("permission", self.check))
+        plan["unsupportedCli"]["file"] = self.target.name
+        plan["unsupportedCli"]["version"] = 4
+        self.assertFalse(self.decide("permission", self.check))
+        del plan["unsupportedCli"]
         plan["constraints"][0]["column"] = "amount; DROP TABLE items"
         self.assertFalse(self.decide("permission", self.check))
 
