@@ -48,6 +48,11 @@ class FixtureDecisions(unittest.TestCase):
         self.check["metadata"]["sqliteSchema"] = plan
         plan["unsupportedCli"] = {"file": self.target.name, "version": 3}
         self.assertTrue(self.decide("permission", self.check))
+        plan["unsupportedCli"]["repeatNoop"] = True
+        self.assertTrue(self.decide("permission", self.check))
+        plan["unsupportedCli"]["repeatNoop"] = 1
+        self.assertFalse(self.decide("permission", self.check))
+        del plan["unsupportedCli"]["repeatNoop"]
         plan["unsupportedCli"]["file"] = "../implementation.py"
         self.assertFalse(self.decide("permission", self.check))
         plan["unsupportedCli"]["file"] = self.target.name

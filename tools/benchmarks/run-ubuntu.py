@@ -241,7 +241,8 @@ def fixture_decision(pending, kind, messages, workspace, editable, checks):
                 return False
             if "unsupportedCli" in plan:
                 cli = plan["unsupportedCli"]
-                if not (isinstance(cli, dict) and set(cli) == {"file", "version"} and isinstance(cli["file"], str)
+                if not (isinstance(cli, dict) and set(cli) in ({"file", "version"}, {"file", "version", "repeatNoop"})
+                        and ("repeatNoop" not in cli or cli["repeatNoop"] is True) and isinstance(cli["file"], str)
                         and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}\.py", cli["file"]) and cli["file"] in editable
                         and type(cli["version"]) is int and cli["version"] == plan["version"] + 1 and cli["version"] <= 2147483647):
                     return False
