@@ -4,3 +4,6 @@
 [submodule "kilo"]
 	path = src/backend
 	url = https://github.com/emranB/kilocode.git
+[submodule "benchmark-libzmq"]
+	path = tests/test_5/libzmq
+	url = https://github.com/zeromq/libzmq.git
