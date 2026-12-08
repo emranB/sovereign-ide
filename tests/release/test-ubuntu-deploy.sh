@@ -13,7 +13,7 @@ cp src/plugins/parallel.mjs "$tools/project/src/plugins/"
 cat >"$tools/project/src/backend/scripts/Linux/ubuntu22.04/install-workspace-worker.sh" <<'WORKER'
 [[ -x "$2/bwrap" && -f "$2/workspace.py" ]]
 WORKER
-touch "$tools/cli"/{workspace.py,package_registry.py,package_publish.py,loopback_listener.py,worker_merge.py,http-check.cjs,bwrap}
+touch "$tools/cli"/{workspace.py,package_registry.py,package_publish.py,loopback_listener.py,worker_merge.py,sqlite_contract.py,http-check.cjs,bwrap}
 chmod +x "$tools/cli/bwrap"
 cat >"$tools/cli/kilo" <<'CLI'
 #!/usr/bin/env bash

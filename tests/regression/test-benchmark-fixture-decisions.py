@@ -36,6 +36,19 @@ class FixtureDecisions(unittest.TestCase):
     def decide(self, kind, pending):
         return runner["fixture_decision"](pending, kind, self.history, self.workspace, self.allowed, self.checks)
 
+    def test_sqlite_schema_approval_binds_the_exact_data_only_plan(self):
+        command, = self.checks
+        plan = {"version": 2, "constraints": [{"table": "items", "column": "amount", "kind": "nonnegative"}]}
+        self.part["tool"] = "bash"
+        self.part["state"]["input"] = {"command": command, "sqliteSchema": plan}
+        self.check["metadata"].update(confinement="read-only source and disposable SQLite snapshots", sqliteSchema=plan)
+        self.assertTrue(self.decide("permission", self.check))
+        self.check["metadata"]["sqliteSchema"] = {"version": 1, "constraints": []}
+        self.assertFalse(self.decide("permission", self.check))
+        self.check["metadata"]["sqliteSchema"] = plan
+        plan["constraints"][0]["column"] = "amount; DROP TABLE items"
+        self.assertFalse(self.decide("permission", self.check))
+
     def test_write_is_bound_to_native_call_and_exact_fixture_file(self):
         self.assertTrue(self.decide("question", self.question))
         self.assertFalse(self.decide("question", dict(self.question, tool=dict(self.link, callID="other"))))

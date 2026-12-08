@@ -230,10 +230,28 @@ def fixture_decision(pending, kind, messages, workspace, editable, checks):
     if kind == "permission" and part["tool"] == "bash":
         meta = pending.get("metadata") or {}
         command = data.get("command")
+        confinement = meta.get("confinement")
+        if "sqliteSchema" in data:
+            plan = data["sqliteSchema"]
+            if not (confinement == "read-only source and disposable SQLite snapshots" and meta.get("sqliteSchema") == plan
+                    and re.fullmatch(r"python3? -m unittest [A-Za-z_][A-Za-z0-9_.]*", command or "")
+                    and isinstance(plan, dict) and set(plan) == {"version", "constraints"}
+                    and type(plan["version"]) is int and 0 <= plan["version"] <= 2147483647
+                    and isinstance(plan["constraints"], list) and 1 <= len(plan["constraints"]) <= 32):
+                return False
+            for rule in plan["constraints"]:
+                keys = {"table", "column", "kind"}
+                if not isinstance(rule, dict) or rule.get("kind") not in {"not_null", "unique", "nonnegative", "foreign_key"}:
+                    return False
+                if rule["kind"] == "foreign_key":
+                    keys.update(("refTable", "refColumn"))
+                if set(rule) != keys or any(not isinstance(rule[k], str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", rule[k]) for k in keys - {"kind"}):
+                    return False
+        elif confinement not in {"read-only workspace", "private loopback and disposable verification workspace"}:
+            return False
         return (pending.get("permission") == "bash" and command in checks
                 and pending.get("patterns") == [command] and meta.get("command") == command
-                and meta.get("workdir") == str(workspace) and meta.get("confinement") in
-                {"read-only workspace", "private loopback and disposable verification workspace"})
+                and meta.get("workdir") == str(workspace))
     operation = part["tool"]
     if operation not in {"write", "edit"} or not isinstance(data.get("filePath"), str):
         return False
