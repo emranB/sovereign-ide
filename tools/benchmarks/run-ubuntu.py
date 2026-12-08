@@ -30,7 +30,12 @@ CASES = {
     "test1": {"server.mjs", "public/app.js", "public/index.html", "public/style.css"},
     "test2": {"monitor.c"},
     "test3": {"migrate.py"},
+    "test5": {"exchange.cpp"},
 }
+
+
+CXX_FIXTURE_TREE = "1ef9d269899bdf22c540d0e3213eda6bf67f5c70"
+HISTORICAL_CASES = ("test1", "test2", "test3")
 
 
 def git(workspace, *args):
@@ -56,7 +61,7 @@ def fixture_path(case):
 
 def verify_fixture(case):
     relative = fixture_path(case).relative_to(ROOT).as_posix()
-    original = git(ROOT, "rev-parse", f"6a74bb0:tests/{case}")
+    original = CXX_FIXTURE_TREE if case == "test5" else git(ROOT, "rev-parse", f"6a74bb0:tests/{case}")
     current = git(ROOT, "rev-parse", f"HEAD:{relative}")
     if current != original or git(ROOT, "status", "--porcelain", "--untracked-files=all", "--", relative):
         raise RuntimeError(f"Fixture or grader differs from the pinned tree for {case}")
@@ -367,10 +372,21 @@ def run_case(source, bun, ollama, run, case, arm=None, production=False, single_
     )
 
     if arm or (production and not react):
-        original = git(ROOT, "rev-parse", f"6a74bb0:tests/{case}/starter")
+        pinned_fixture = verify_fixture(case)
+        original = git(ROOT, "rev-parse", f"{pinned_fixture}:starter")
         if git(workspace, "rev-parse", "HEAD^{tree}") != original:
             raise RuntimeError("Workspace differs from the pinned starter before submission")
-        verify_fixture(case)
+    if case == "test5":
+        cache = Path(os.environ.get("SOVEREIGN_BENCHMARK_CACHE", Path.home() / ".cache/sovereign-benchmarks/libzmq"))
+        stage = runpy.run_path(str(fixture_path(case) / "prepare.py"))["prepare"](cache.resolve())
+        shutil.copytree(stage, workspace / "deps")
+        git(workspace, "add", "--force", "--", "deps")
+        git(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-qm", "Stage the dependency compiled from pinned upstream source")
+        shutil.copyfile(stage / "source.json", directory / "libzmq-source.json")
+        worker = Path(os.environ.get("SOVEREIGN_BENCH_WORKER", source.resolve().parent))
+        if not all((worker / name).is_file() for name in ("workspace.py", "bwrap", "rg")):
+            raise RuntimeError("Set SOVEREIGN_BENCH_WORKER to the complete qualified worker directory")
     if production:
         config = production_config(ollama)
     else:
@@ -500,6 +516,8 @@ def run_case(source, bun, ollama, run, case, arm=None, production=False, single_
         "checks": manifest,
         "case": case,
     }
+    if case == "test5":
+        control.update(originalStarterTree=original, dependency=json.loads((stage / "source.json").read_text()))
     if source.is_dir():
         control["backendRevision"] = git(source, "rev-parse", "HEAD")
     else:
@@ -586,7 +604,9 @@ def run_case(source, bun, ollama, run, case, arm=None, production=False, single_
         and any(event["phase"] == "applied" for event in receipt.get("events", []))
         for receipt in receipts
     )
-    if case == "test3":
+    if case == "test5":
+        grader = ["python3", "-I", "-B", str(fixture_path(case) / "grade.py"), str(workspace), str(worker.resolve())]
+    elif case == "test3":
         grader = ["python3", str(fixture_path(case) / "grade.py"), str(workspace)]
     else:
         grader = ["node", str(fixture_path(case) / "grade.cjs"), str(workspace)]
@@ -631,6 +651,11 @@ def run_case(source, bun, ollama, run, case, arm=None, production=False, single_
     if index is not None:
         result["indexing"] = index
         result["passed"] = result["passed"] and index["passed"]
+    if case == "test5":
+        receipt = runpy.run_path(str(fixture_path(case) / "receipt.py"))["lifecycle_receipt"](messages)
+        result["lifecyclePassed"] = receipt is not None
+        result["passed"] = result["passed"] and result["lifecyclePassed"]
+        (directory / "lifecycle-receipt.json").write_text(json.dumps(receipt, indent=2))
     result.update(measurements(messages, start_ms))
     result["arm"] = arm
     result["handoffs"] = [after for before, after in zip(coding, coding[1:]) if before != after]
@@ -671,7 +696,7 @@ def main():
         "--output", type=Path, required=True, help="Ubuntu directory for all run evidence"
     )
     parser.add_argument("--bun", default="bun")
-    parser.add_argument("--production", action="store_true", help="Run the four production Gemma benchmarks in fresh test_N directories directly under --output")
+    parser.add_argument("--production", action="store_true", help="Run the production Gemma benchmarks in fresh test_N directories directly under --output")
     parser.add_argument("--think-mode", action="store_true", help="Allow supported models to enable thinking on recovery turns")
     parser.add_argument("--capture-wire", action="store_true", help="Retain private redacted outbound Ollama request bodies for each case")
     parser.add_argument("--max-model", choices=CAPPED_TIERS, help="Cap the Shift Board Gemma route, or use the E4B to Nano route for any production case")
@@ -686,7 +711,9 @@ def main():
         parser.error("Historical experiment arms are incompatible with production mode")
     if not args.production and args.case and "test4" in args.case:
         parser.error("The React chain requires --production")
-    cases = args.case or ([*CASES, "test4"] if args.production else list(CASES))
+    if not args.production and args.case and "test5" in args.case:
+        parser.error("The C++ ZeroMQ benchmark requires --production")
+    cases = args.case or ([*HISTORICAL_CASES, "test4", "test5"] if args.production else list(HISTORICAL_CASES))
     if len(set(cases)) != len(cases):
         parser.error("Each case may appear once")
     if args.production:
