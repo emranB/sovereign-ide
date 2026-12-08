@@ -259,7 +259,10 @@ def fixture_decision(pending, kind, messages, workspace, editable, checks):
             if not any(st["input"].get("command") == command and
                        ((meta.get("originalOnly") is True and not meta.get("sqliteSchema") and not meta.get("instrumentation")
                          and not st["input"].get("candidateCheck") and not st["input"].get("sqliteSchema")
-                         and re.fullmatch(r"python3? -m unittest [A-Za-z_][A-Za-z0-9_.]*", command or "")) or
+                         and (re.fullmatch(r"python3? -m unittest [A-Za-z_][A-Za-z0-9_.]*", command or "") or
+                              (Path(info["file"]).suffix in {".cc", ".cpp", ".cxx", ".mm"} and
+                               re.fullmatch(r"node [A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[cm]?js", command or "") and
+                               st.get("metadata", {}).get("exit") not in (None, 0) and not st["input"].get("instrumentation")))) or
                         (meta.get("sqliteSchema") and st["input"].get("sqliteSchema") == meta["sqliteSchema"]) or
                         (meta.get("instrumentation") == "undefined-behavior" and st["input"].get("instrumentation") == "undefined-behavior"))
                        for st in previous):
