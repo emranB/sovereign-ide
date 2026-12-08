@@ -75,6 +75,11 @@ class FixtureDecisions(unittest.TestCase):
         prior={"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":command}}}
         self.history[0]["parts"].append(prior)
         self.assertTrue(self.decide("permission",self.check))
+        self.check["metadata"]["traceMissingException"] = True
+        self.assertFalse(self.decide("permission",self.check))
+        prior["state"]["output"] = "AssertionError: ValueError not raised\n"
+        self.assertTrue(self.decide("permission",self.check))
+        self.check["metadata"].pop("traceMissingException")
         self.target.write_text("changed")
         self.assertFalse(self.decide("permission",self.check))
         self.target.write_text("")

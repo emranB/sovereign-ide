@@ -244,6 +244,13 @@ def fixture_decision(pending, kind, messages, workspace, editable, checks):
                 return False
             previous = [p["state"] for m in messages if m["info"]["role"] == "assistant" for p in m["parts"]
                         if p.get("type") == "tool" and p.get("tool") == "bash" and p["state"]["status"] == "completed"]
+            if "traceMissingException" in meta:
+                original = [st for st in previous if st["input"].get("command") == command
+                            and not st["input"].get("candidateCheck") and not st["input"].get("sqliteSchema")]
+                if not (meta["traceMissingException"] is True and meta.get("originalOnly") is True and original
+                        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}\.py", info["file"])
+                        and re.search(r"^AssertionError: [^\n]+ not raised(?:$| )", original[-1].get("output", ""), re.M)):
+                    return False
             if not any(st["input"].get("command") == command and
                        ((meta.get("originalOnly") is True and not meta.get("sqliteSchema") and not meta.get("instrumentation")
                          and not st["input"].get("candidateCheck") and not st["input"].get("sqliteSchema")
