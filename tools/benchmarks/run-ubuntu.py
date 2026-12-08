@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -22,7 +23,8 @@ TESTS = ROOT / "tests"
 HARNESS = runpy.run_path(str(TOOLS / "live-recovery.py"))
 TIERS = HARNESS["TIERS"]
 PRODUCTION_TIERS = TIERS
-CAPPED_TIERS = {"e4b": PRODUCTION_TIERS[:1], "26b": PRODUCTION_TIERS[:2]}
+NANO_ROUTE = (PRODUCTION_TIERS[0], "nemotron-nano:9b-v2-q4_K_M")
+CAPPED_TIERS = {"e4b": PRODUCTION_TIERS[:1], "26b": PRODUCTION_TIERS[:2], "nano": NANO_ROUTE}
 EMBEDDING = "embeddinggemma-2:270m"
 CASES = {
     "test1": {"server.mjs", "public/app.js", "public/index.html", "public/style.css"},
@@ -208,9 +210,88 @@ def start_session(request, directory, production):
     return request("/session", {})["id"]
 
 
-def run_case(source, bun, ollama, run, case, arm=None, production=False, single_model=None, embedding_origin=None, think_mode=False):
+def check_workspace_runtime(source, env):
+    if source.is_file() and (env.get("SOVEREIGN_AGENT_MODE") or env.get("SOVEREIGN_BACKEND_ENDPOINT_FILE")):
+        helper = source.resolve().with_name("workspace.py")
+        if not helper.is_file():
+            raise RuntimeError(f"Packaged backend is missing {helper}. Use the CLI in its complete release directory.")
+
+
+def fixture_decision(pending, kind, messages, workspace, editable, checks):
+    link = pending.get("tool") or {}
+    if not link.get("messageID") or not link.get("callID"):
+        return False
+    part = next((p for m in messages if m["info"]["role"] == "assistant" and m["info"]["id"] == link["messageID"]
+                 for p in m["parts"] if p.get("type") == "tool" and p.get("callID") == link["callID"]
+                 and p["state"]["status"] == "running"), None)
+    if part is None:
+        return False
+    data = part["state"]["input"]
+    if kind == "permission" and part["tool"] == "bash":
+        meta = pending.get("metadata") or {}
+        command = data.get("command")
+        return (pending.get("permission") == "bash" and command in checks
+                and pending.get("patterns") == [command] and meta.get("command") == command
+                and meta.get("workdir") == str(workspace) and meta.get("confinement") in
+                {"read-only workspace", "private loopback and disposable verification workspace"})
+    operation = part["tool"]
+    if operation not in {"write", "edit"} or not isinstance(data.get("filePath"), str):
+        return False
+    target = workspace / data["filePath"]
+    if target not in {workspace / name for name in editable}:
+        return False
+    try:
+        if target.resolve(strict=True) != target or not target.is_file():
+            return False
+    except (OSError, RuntimeError):
+        return False
+    if kind == "permission":
+        meta = pending.get("metadata") or {}
+        return (pending.get("permission") == "edit" and meta.get("filepath") == str(target)
+                and meta.get("operation") == operation and pending.get("patterns") == [str(target.relative_to(workspace))])
+    questions = pending.get("questions", [])
+    if len(questions) != 1:
+        return False
+    q = questions[0]
+    return (pending.get("blocking") is True and q.get("header") == "Filesystem target" and q.get("custom") is False
+            and q.get("question") == f"Authorize {operation} on {target} for this call?"
+            and [option.get("label") for option in q.get("options", [])] == ["Authorize this target", "Deny"])
+
+
+def submit_fixture(request, session, body, directory, editable, checks):
+    route = f"/session/{session}/message"
+    workspace = directory / "workspace"
+    with ThreadPoolExecutor(1) as pool:
+        turn = pool.submit(request, route, body, timeout=3600)
+        try:
+            while not wait([turn], timeout=.25).done:
+                for kind in ("question", "permission"):
+                    for pending in request("/" + kind):
+                        if pending["sessionID"] != session:
+                            continue
+                        allow = fixture_decision(pending, kind, request(route), workspace, editable, checks)
+                        path = f"/{kind}/{pending['id']}"
+                        if kind == "permission":
+                            request(path + "/reply", {"reply": "once" if allow else "reject"})
+                        elif allow:
+                            request(path + "/reply", {"answers": [["Authorize this target"]]})
+                        else:
+                            request(path + "/reject", {})
+                        receipt = {"id": pending["id"], "session": session, "kind": kind, "allowed": allow}
+                        with (directory / "decisions.jsonl").open("a") as stream:
+                            stream.write(json.dumps(receipt) + "\n")
+            return turn.result()
+        except BaseException:
+            request(f"/session/{session}/abort", {})
+            raise
+
+
+def run_case(source, bun, ollama, run, case, arm=None, production=False, single_model=None, embedding_origin=None, think_mode=False, nano_handoff=False):
+    check_workspace_runtime(source, os.environ)
     beginning = time.monotonic()
-    tiers = (single_model,) if single_model else PRODUCTION_TIERS if production else TIERS
+    if nano_handoff and (not production or single_model):
+        raise ValueError("Nano handoff requires the production E4B primary")
+    tiers = (single_model,) if single_model else NANO_ROUTE if nano_handoff else PRODUCTION_TIERS if production else TIERS
     directory = run / ("test_" + case[4:] if production else case)
     workspace = directory / "workspace"
     react = case == "test4"
@@ -258,6 +339,10 @@ def run_case(source, bun, ollama, run, case, arm=None, production=False, single_
         for agent in config["agent"].values():
             agent["model"] = selected
         config["indexing"]["ollama"]["baseUrl"] = embedding_origin
+    if nano_handoff:
+        primary, nano = NANO_ROUTE
+        models = config["provider"]["ollama"]["models"]
+        config["provider"]["ollama"]["models"] = {primary: models[primary], nano: dict(models[primary], name=nano)}
     config["enabled_providers"] = ["ollama"]
     manifest = json.loads((workspace / "sovereign.verify.json").read_text())
     commands = {command: "allow" for command in manifest["success"].values()}
@@ -291,6 +376,9 @@ def run_case(source, bun, ollama, run, case, arm=None, production=False, single_
     routing = directory / "routing.json"
     policy = ({"suite": "custom", "models": ["ollama/" + single_model], "strongest": "ollama/" + single_model,
                "autoEscalation": False} if single_model else {"suite": "gemma", "autoEscalation": True})
+    if nano_handoff:
+        policy = {"suite": "custom", "models": ["ollama/" + tier for tier in tiers],
+                  "strongest": "ollama/" + tiers[-1], "autoEscalation": True}
     policy["thinkMode"] = think_mode
     routing.write_text(json.dumps(policy))
     password = secrets.token_hex(16)
@@ -400,15 +488,15 @@ def run_case(source, bun, ollama, run, case, arm=None, production=False, single_
             return result
         start_ms = time.time_ns() // 1_000_000
         start = time.monotonic()
-        request(
-            f"/session/{session}/message",
-            {
-                "agent": "code",
-                "model": {"providerID": "ollama", "modelID": tiers[0]},
-                "parts": [{"type": "text", "text": prompt}],
-            },
-            timeout=None,
-        )
+        body = {
+            "agent": "code",
+            "model": {"providerID": "ollama", "modelID": tiers[0]},
+            "parts": [{"type": "text", "text": prompt}],
+        }
+        if production:
+            submit_fixture(request, session, body, directory, CASES[case], manifest["success"].values())
+        else:
+            request(f"/session/{session}/message", body, timeout=None)
         prompt_seconds = round(time.monotonic() - start, 2)
         messages = request(f"/session/{session}/message")
         index = finish_index(request, directory) if production else None
@@ -533,14 +621,14 @@ def main():
     parser.add_argument("--production", action="store_true", help="Run the four production Gemma benchmarks in fresh test_N directories directly under --output")
     parser.add_argument("--think-mode", action="store_true", help="Allow supported models to enable thinking on recovery turns")
     parser.add_argument("--capture-wire", action="store_true", help="Retain private redacted outbound Ollama request bodies for each case")
-    parser.add_argument("--max-model", choices=CAPPED_TIERS, help="Set the highest Gemma generation tier for Shift Board, including workers")
+    parser.add_argument("--max-model", choices=CAPPED_TIERS, help="Cap the Shift Board Gemma route, or use the E4B to Nano route for any production case")
     parser.add_argument("--case", choices=[*CASES, "test4"], action="append")
     parser.add_argument(
         "--arm", choices=["A", "B", "C"], help="matched baseline, diagnostics, or focused recovery"
     )
     args = parser.parse_args()
-    if args.max_model and (not args.production or args.case != ["test1"]):
-        parser.error("--max-model requires --production --case test1")
+    if args.max_model and (not args.production or (args.max_model != "nano" and args.case != ["test1"])):
+        parser.error("--max-model requires production; Gemma-only caps also require --case test1")
     if args.production and args.arm:
         parser.error("Historical experiment arms are incompatible with production mode")
     if not args.production and args.case and "test4" in args.case:
@@ -596,17 +684,19 @@ def main():
                 relay = runpy.run_path(str(TOOLS / "ollama-cap.py"))["capped_ollama"]
                 with relay(ollama, active_tiers, EMBEDDING, capture) as (endpoint, requests, denied):
                     try:
-                        result = run_case(args.source.resolve(), args.bun, endpoint, run, case, args.arm, args.production, think_mode=args.think_mode)
+                        result = run_case(args.source.resolve(), args.bun, endpoint, run, case, args.arm, args.production,
+                                          think_mode=args.think_mode, nano_handoff=args.max_model == "nano")
                     finally:
                         receipt = {"origin": ollama, "allowedGeneration": list(active_tiers), "embedding": EMBEDDING,
                                    "requests": [{"path": path, "model": model, "count": n} for (path, model), n in requests.items()],
                                    "denied": denied}
-                        (run / "model-cap.json").write_text(json.dumps(receipt, indent=2))
+                        cap_file = run / (f"{case}-model-cap.json" if args.max_model == "nano" else "model-cap.json")
+                        cap_file.write_text(json.dumps(receipt, indent=2))
                 reported = {model for parallel in result.get("parallel", []) for row in
                             [*parallel.get("branches", []), *parallel.get("events", [])]
                             if (model := row.get("model"))}
                 receipt["offRouteReported"] = sorted((set(result.get("codingModels", [])) | reported) - set(active_tiers))
-                (run / "model-cap.json").write_text(json.dumps(receipt, indent=2))
+                cap_file.write_text(json.dumps(receipt, indent=2))
                 result["modelCap"] = receipt
                 result["passed"] = result["passed"] and not denied and not receipt["offRouteReported"] and any(
                     model == active_tiers[0] and path in {"/api/chat", "/v1/chat/completions", "/api/generate"}

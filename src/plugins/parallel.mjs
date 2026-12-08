@@ -600,7 +600,7 @@ export async function ollamaProposal({ url, apiKey, model, think, thinkModeEnabl
     } } } };
   const payload = {
     model,
-    stream: true, think: think === null ? undefined : think ?? (/^(?:gemma4|qwen3(?:\.5)?):/i.test(model) ? false : undefined), truncate: false, shift: false,
+    stream: true, think: think === null ? undefined : think ?? (/^(?:(?:gemma4|qwen3(?:\.5)?):|nemotron-nano:9b-v2(?:-|$))/i.test(model) ? false : undefined), truncate: false, shift: false,
     options: { temperature: 0, num_ctx: contextWindow, num_predict: Math.min(3072, Math.max(1, Math.floor(contextWindow / 4))) },
     format: {
       type: "object", additionalProperties: false, required: ["files"],
@@ -1185,7 +1185,7 @@ export async function runParallelRepair({
             nextAction: scopedRepair ? "Correct the cause shown in latestCheck at the current checkpoint. Use an exact edit for a local repair." : diagnostic.slice(-1200),
           } : undefined;
           const setting = Object.hasOwn(thinkingOptions, current) ? thinkingOptions[current] :
-            (/^(?:gemma4|qwen3(?:\.5)?):/i.test(current) ? true : undefined);
+            (/^(?:(?:gemma4|qwen3(?:\.5)?):|nemotron-nano:9b-v2(?:-|$))/i.test(current) ? true : undefined);
           const think = setting == null ? setting : recovering && thinkModeEnabled() ? setting : false;
           const key = JSON.stringify([branch.name, current]);
           const adaptive = !Object.hasOwn(thinkingOptions, current) && think === true;
